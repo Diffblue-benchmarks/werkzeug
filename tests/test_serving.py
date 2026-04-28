@@ -22,6 +22,7 @@ from werkzeug.serving import (
     is_ssl_error,
     load_ssl_context,
     make_server,
+    make_ssl_devcert,
     select_address_family,
 )
 
@@ -906,3 +907,41 @@ class TestLoadSslContext:
             assert isinstance(ctx, ssl.SSLContext)
         finally:
             os.remove(combined_path)
+
+
+# ---- make_ssl_devcert tests ----
+
+
+class TestMakeSslDevcert:
+    def test_returns_cert_and_key_file_paths(self, tmp_path):
+        base = str(tmp_path / "devcert")
+        cert_file, pkey_file = make_ssl_devcert(base, cn="localhost")
+        assert cert_file == base + ".crt"
+        assert pkey_file == base + ".key"
+
+    def test_cert_file_exists(self, tmp_path):
+        base = str(tmp_path / "devcert")
+        cert_file, pkey_file = make_ssl_devcert(base, cn="localhost")
+        assert os.path.isfile(cert_file)
+        assert os.path.isfile(pkey_file)
+
+    def test_cert_file_is_pem(self, tmp_path):
+        base = str(tmp_path / "devcert")
+        cert_file, pkey_file = make_ssl_devcert(base, cn="localhost")
+        with open(cert_file, "rb") as f:
+            assert f.read().startswith(b"-----BEGIN CERTIFICATE-----")
+        with open(pkey_file, "rb") as f:
+            content = f.read()
+        assert b"-----BEGIN" in content
+
+    def test_host_parameter_sets_cn(self, tmp_path):
+        base = str(tmp_path / "devcert")
+        cert_file, pkey_file = make_ssl_devcert(base, host="example.com")
+        assert os.path.isfile(cert_file)
+        assert os.path.isfile(pkey_file)
+
+    def test_host_overrides_cn(self, tmp_path):
+        base = str(tmp_path / "devcert")
+        cert_file, pkey_file = make_ssl_devcert(base, host="myhost.local", cn="ignored")
+        assert os.path.isfile(cert_file)
+        assert os.path.isfile(pkey_file)
