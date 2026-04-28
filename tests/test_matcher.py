@@ -326,3 +326,32 @@ def test_match_trailing_slash_websocket_mismatch():
     with pytest.raises(NoMatch) as exc_info:
         do_match(matcher, "/ws/", websocket=False)
     assert exc_info.value.websocket_mismatch is True
+
+
+# ---------------------------------------------------------------------------
+# match – merge_slashes retry raises SlashRequired (lines 184-185)
+# ---------------------------------------------------------------------------
+
+
+def test_match_merge_slashes_retry_raises_request_path_with_slash():
+    # With merge_slashes=True and a double-slash URL, after merging the
+    # normalized path triggers SlashRequired (lines 184-185) → RequestPath
+    matcher = make_matcher(
+        [Rule("/a/b/", endpoint="ab", strict_slashes=True)], merge_slashes=True
+    )
+    with pytest.raises(RequestPath) as exc_info:
+        do_match(matcher, "/a//b")
+    assert exc_info.value.path_info == "/a/b/"
+
+
+# ---------------------------------------------------------------------------
+# match – ValidationError from to_python raises NoMatch (lines 197-198)
+# ---------------------------------------------------------------------------
+
+
+def test_match_converter_to_python_validation_error_raises_no_match():
+    # IntegerConverter with min enforces validation in to_python; a value that
+    # matches the regex but falls below min raises ValidationError → NoMatch
+    matcher = make_matcher([Rule("/count/<int(min=10):n>", endpoint="count")])
+    with pytest.raises(NoMatch):
+        do_match(matcher, "/count/5")
