@@ -1,6 +1,7 @@
 """Tests for werkzeug.debug.__init__"""
 from __future__ import annotations
 
+import json
 import os
 import time
 from io import StringIO
@@ -490,6 +491,103 @@ def test_execute_command_trusted_host():
     request = Request(env)
     result = app.execute_command(request, "1+1", frame)
     assert result.status_code == 200
+
+
+# ── DebuggedApplication.pin_auth ─────────────────────────────────────────────
+
+
+def make_pin_auth_request(host="localhost", query_string=""):
+    from werkzeug.test import EnvironBuilder
+    from werkzeug.wrappers.request import Request
+
+    builder = EnvironBuilder(
+        method="GET",
+        path="/",
+        headers={"Host": host},
+        query_string=query_string,
+    )
+    return Request(builder.get_environ())
+
+
+def test_pin_auth_untrusted_host():
+    from werkzeug.exceptions import SecurityError
+
+    app = DebuggedApplication(simple_app)
+    request = make_pin_auth_request(host="evil.com")
+    result = app.pin_auth(request)
+    assert isinstance(result, SecurityError)
+
+
+def test_pin_auth_bad_cookie_calls_fail_and_deletes_cookie(mocker):
+    app = DebuggedApplication(simple_app, pin_security=False)
+    app.pin = "123-456"
+    app._pin_cookie = "test_wzd_cookie"
+
+    mocker.patch.object(app, "check_pin_trust", return_value=None)
+    mock_fail = mocker.patch.object(app, "_fail_pin_auth")
+
+    request = make_pin_auth_request()
+    rv = app.pin_auth(request)
+
+    mock_fail.assert_called_once()
+    assert rv.status_code == 200
+    data = json.loads(rv.get_data(as_text=True))
+    assert data["auth"] is False
+    # bad_cookie path should delete the cookie
+    assert "test_wzd_cookie" in rv.headers.get("Set-Cookie", "")
+
+
+def test_pin_auth_trusted_auth_true(mocker):
+    app = DebuggedApplication(simple_app, pin_security=False)
+    app.pin = "123-456"
+    app._pin_cookie = "test_wzd_cookie"
+
+    mocker.patch.object(app, "check_pin_trust", return_value=True)
+
+    request = make_pin_auth_request()
+    rv = app.pin_auth(request)
+
+    assert rv.status_code == 200
+    data = json.loads(rv.get_data(as_text=True))
+    assert data["auth"] is True
+    assert data["exhausted"] is False
+    # auth=True should set the pin cookie
+    assert "test_wzd_cookie" in rv.headers.get("Set-Cookie", "")
+
+
+def test_pin_auth_exhausted(mocker):
+    app = DebuggedApplication(simple_app, pin_security=False)
+    app.pin = "123-456"
+    app._pin_cookie = "test_wzd_cookie"
+    app._failed_pin_auth.value = 10
+
+    mocker.patch.object(app, "check_pin_trust", return_value=False)
+
+    request = make_pin_auth_request()
+    rv = app.pin_auth(request)
+
+    assert rv.status_code == 200
+    data = json.loads(rv.get_data(as_text=True))
+    assert data["auth"] is False
+    assert data["exhausted"] is True
+
+
+def test_pin_auth_wrong_pin_calls_fail(mocker):
+    app = DebuggedApplication(simple_app, pin_security=False)
+    app.pin = "123-456"
+    app._pin_cookie = "test_wzd_cookie"
+    app._failed_pin_auth.value = 0
+
+    mocker.patch.object(app, "check_pin_trust", return_value=False)
+    mock_fail = mocker.patch.object(app, "_fail_pin_auth")
+
+    request = make_pin_auth_request(query_string="pin=wrong-pin")
+    rv = app.pin_auth(request)
+
+    mock_fail.assert_called_once()
+    data = json.loads(rv.get_data(as_text=True))
+    assert data["auth"] is False
+    assert data["exhausted"] is False
 
 
 # ── DebuggedApplication.debug_application ────────────────────────────────────
