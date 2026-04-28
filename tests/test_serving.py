@@ -680,3 +680,43 @@ class TestWSGIRequestHandlerWithServer:
         finally:
             srv.server_close()
             sock.close()
+
+
+# ---- BaseWSGIServer.serve_forever tests ----
+
+
+class TestBaseWSGIServerServeForever:
+    def test_serve_forever_calls_super_and_server_close(self, mocker):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        mock_super = mocker.patch(
+            "http.server.HTTPServer.serve_forever", return_value=None
+        )
+        real_close = srv.server_close
+        mock_close = mocker.patch.object(srv, "server_close", side_effect=real_close)
+        srv.serve_forever(poll_interval=0.1)
+        mock_super.assert_called_once_with(poll_interval=0.1)
+        mock_close.assert_called_once()
+
+    def test_serve_forever_keyboard_interrupt_suppressed(self, mocker):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        mocker.patch(
+            "http.server.HTTPServer.serve_forever",
+            side_effect=KeyboardInterrupt,
+        )
+        real_close = srv.server_close
+        mock_close = mocker.patch.object(srv, "server_close", side_effect=real_close)
+        # KeyboardInterrupt should be caught and not propagated
+        srv.serve_forever()
+        mock_close.assert_called_once()
+
+    def test_serve_forever_server_close_called_on_exception(self, mocker):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        mocker.patch(
+            "http.server.HTTPServer.serve_forever",
+            side_effect=RuntimeError("unexpected"),
+        )
+        real_close = srv.server_close
+        mock_close = mocker.patch.object(srv, "server_close", side_effect=real_close)
+        with pytest.raises(RuntimeError, match="unexpected"):
+            srv.serve_forever()
+        mock_close.assert_called_once()
