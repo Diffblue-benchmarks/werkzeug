@@ -409,3 +409,54 @@ class TestGetPackageLoader:
         name, opener = loader("nonexistent_file_that_does_not_exist.xyz")
         assert name is None
         assert opener is None
+
+    def test_get_package_loader_returns_none_for_path_traversal(self):
+        # safe_join returns None for path traversal, triggering line 174
+        m = SharedDataMiddleware(make_app(), {})
+        loader = m.get_package_loader("werkzeug", "")
+        name, opener = loader("../../etc/passwd")
+        assert name is None
+        assert opener is None
+
+    def test_get_package_loader_returns_file_resource(self):
+        # werkzeug is a filesystem package so open_resource returns a real file
+        # covering lines 189-198
+        m = SharedDataMiddleware(make_app(), {})
+        loader = m.get_package_loader("werkzeug", "")
+        name, opener = loader("__init__.py")
+        assert name == "__init__.py"
+        assert callable(opener)
+        fh, mtime, size = opener()
+        try:
+            assert size > 0
+            assert isinstance(mtime, datetime)
+            assert mtime.tzinfo is not None
+        finally:
+            fh.close()
+
+    def test_get_package_loader_returns_bytesio_resource(self, mocker):
+        # Mock reader.open_resource to return BytesIO, covering lines 183-187
+        import importlib.util
+
+        m = SharedDataMiddleware(make_app(), {})
+        fake_data = b"fake resource data"
+        bio = BytesIO(fake_data)
+
+        spec = importlib.util.find_spec("werkzeug")
+        real_reader = spec.loader.get_resource_reader("werkzeug")
+        mocker.patch.object(real_reader, "open_resource", return_value=bio)
+        mocker.patch(
+            "importlib.util.find_spec",
+            return_value=mocker.MagicMock(
+                loader=mocker.MagicMock(
+                    get_resource_reader=mocker.MagicMock(return_value=real_reader)
+                )
+            ),
+        )
+        loader = m.get_package_loader("werkzeug", "")
+        name, opener = loader("__init__.py")
+        assert name == "__init__.py"
+        assert callable(opener)
+        fh, mtime, size = opener()
+        assert fh is bio
+        assert size == len(fake_data)
