@@ -259,3 +259,70 @@ def test_match_trailing_slash_non_strict():
     )
     rule, _ = do_match(matcher, "/items/")
     assert rule.endpoint == "items"
+
+
+# ---------------------------------------------------------------------------
+# match – suffixed path converter (lines 141-143)
+# ---------------------------------------------------------------------------
+
+
+def test_match_path_converter_with_trailing_slash():
+    # Rule with path converter ending in /; accessing with trailing slash triggers
+    # the suffixed branch (lines 141-143) where suffix=="/" → remaining=[""]
+    matcher = make_matcher([Rule("/<path:filename>/", endpoint="files")])
+    rule, values = do_match(matcher, "/foo/bar/")
+    assert rule.endpoint == "files"
+    assert values["filename"] == "foo/bar"
+
+
+def test_match_path_converter_without_trailing_slash_redirects():
+    # Same rule accessed without trailing slash should raise RequestPath
+    matcher = make_matcher([Rule("/<path:filename>/", endpoint="files")])
+    with pytest.raises(RequestPath) as exc_info:
+        do_match(matcher, "/foo/bar")
+    assert exc_info.value.path_info == "/foo/bar/"
+
+
+# ---------------------------------------------------------------------------
+# match – trailing slash strict_slashes=True skips rule (line 164)
+# ---------------------------------------------------------------------------
+
+
+def test_match_trailing_slash_strict_slashes_skipped():
+    # A rule with strict_slashes=True (default) should NOT match when URL has
+    # trailing slash that isn't part of the rule (triggers `continue` at line 164)
+    matcher = make_matcher([Rule("/items", endpoint="items", strict_slashes=True)])
+    with pytest.raises(NoMatch):
+        do_match(matcher, "/items/")
+
+
+# ---------------------------------------------------------------------------
+# match – trailing slash block: method not allowed (line 166)
+# ---------------------------------------------------------------------------
+
+
+def test_match_trailing_slash_method_not_allowed():
+    # Rule with non-strict slashes but restricted methods; accessing with trailing
+    # slash and wrong method triggers have_match_for.update (line 166)
+    matcher = make_matcher(
+        [Rule("/submit", endpoint="submit", methods=["POST"], strict_slashes=False)]
+    )
+    with pytest.raises(NoMatch) as exc_info:
+        do_match(matcher, "/submit/", method="GET")
+    assert "POST" in exc_info.value.have_match_for
+
+
+# ---------------------------------------------------------------------------
+# match – trailing slash block: websocket mismatch (line 168)
+# ---------------------------------------------------------------------------
+
+
+def test_match_trailing_slash_websocket_mismatch():
+    # Rule with non-strict slashes and websocket=True; accessing with trailing
+    # slash as HTTP triggers websocket_mismatch=True (line 168)
+    matcher = make_matcher(
+        [Rule("/ws", endpoint="ws", websocket=True, strict_slashes=False)]
+    )
+    with pytest.raises(NoMatch) as exc_info:
+        do_match(matcher, "/ws/", websocket=False)
+    assert exc_info.value.websocket_mismatch is True
