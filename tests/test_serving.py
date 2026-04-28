@@ -945,3 +945,77 @@ class TestMakeSslDevcert:
         cert_file, pkey_file = make_ssl_devcert(base, host="myhost.local", cn="ignored")
         assert os.path.isfile(cert_file)
         assert os.path.isfile(pkey_file)
+
+
+# ---- WSGIRequestHandler.handle tests ----
+
+
+class TestWSGIRequestHandlerHandle:
+    def _make_handler(self, mocker):
+        """Create a WSGIRequestHandler without calling __init__."""
+        handler = serving.WSGIRequestHandler.__new__(serving.WSGIRequestHandler)
+        mock_server = mocker.MagicMock()
+        mock_server.ssl_context = None
+        handler.server = mock_server
+        return handler
+
+    def test_handle_connection_error_calls_connection_dropped(self, mocker):
+        handler = self._make_handler(mocker)
+        err = ConnectionError("dropped")
+        mocker.patch(
+            "http.server.BaseHTTPRequestHandler.handle", side_effect=err
+        )
+        connection_dropped = mocker.patch.object(handler, "connection_dropped")
+
+        handler.handle()
+
+        connection_dropped.assert_called_once_with(err)
+
+    def test_handle_timeout_error_calls_connection_dropped(self, mocker):
+        handler = self._make_handler(mocker)
+        err = TimeoutError("timed out")
+        mocker.patch(
+            "http.server.BaseHTTPRequestHandler.handle", side_effect=err
+        )
+        connection_dropped = mocker.patch.object(handler, "connection_dropped")
+
+        handler.handle()
+
+        connection_dropped.assert_called_once_with(err)
+
+    def test_handle_ssl_error_with_ssl_context_logs_and_does_not_raise(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.server.ssl_context = mocker.MagicMock()
+        err = ssl.SSLError("SSL handshake failed")
+        mocker.patch(
+            "http.server.BaseHTTPRequestHandler.handle", side_effect=err
+        )
+        log_error = mocker.patch.object(handler, "log_error")
+
+        handler.handle()
+
+        log_error.assert_called_once()
+        args = log_error.call_args[0]
+        assert "SSL" in args[0]
+
+    def test_handle_non_ssl_exception_without_ssl_context_reraises(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.server.ssl_context = None
+        err = RuntimeError("unexpected crash")
+        mocker.patch(
+            "http.server.BaseHTTPRequestHandler.handle", side_effect=err
+        )
+
+        with pytest.raises(RuntimeError, match="unexpected crash"):
+            handler.handle()
+
+    def test_handle_non_ssl_exception_with_ssl_context_reraises(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.server.ssl_context = mocker.MagicMock()
+        err = RuntimeError("non-ssl crash with ssl_context set")
+        mocker.patch(
+            "http.server.BaseHTTPRequestHandler.handle", side_effect=err
+        )
+
+        with pytest.raises(RuntimeError):
+            handler.handle()
