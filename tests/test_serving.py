@@ -1449,3 +1449,182 @@ class TestRunWsgiExceptionHandling:
         response, body = self._make_server_and_request(app)
         assert response.status == 200
         assert body == b""
+
+
+# ---- WSGIRequestHandler.make_environ tests ----
+
+
+class TestWSGIRequestHandlerMakeEnviron:
+    """Tests targeting uncovered lines in WSGIRequestHandler.make_environ."""
+
+    def _make_handler(self, mocker, path="/", headers=None, client_address=("127.0.0.1", 1234)):
+        from http.client import HTTPMessage
+
+        handler = serving.WSGIRequestHandler.__new__(serving.WSGIRequestHandler)
+        handler.path = path
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        handler.client_address = client_address
+
+        mock_server = mocker.MagicMock()
+        mock_server.ssl_context = None
+        mock_server.multithread = False
+        mock_server.multiprocess = False
+        mock_server.server_address = ("127.0.0.1", 5000)
+        mock_server._server_version = "Werkzeug/test"
+        handler.server = mock_server
+
+        handler.rfile = io.BytesIO(b"")
+
+        mock_conn = mocker.MagicMock()
+        mock_conn.getpeercert.side_effect = AttributeError
+        handler.connection = mock_conn
+
+        msg = HTTPMessage()
+        for k, v in (headers or {}).items():
+            msg[k] = v
+        handler.headers = msg
+
+        return handler
+
+    def test_basic_environ_keys(self, mocker):
+        handler = self._make_handler(mocker)
+        environ = handler.make_environ()
+        assert environ["REQUEST_METHOD"] == "GET"
+        assert environ["PATH_INFO"] == "/"
+        assert environ["wsgi.url_scheme"] == "http"
+        assert environ["SERVER_NAME"] == "127.0.0.1"
+        assert environ["SERVER_PORT"] == "5000"
+        assert environ["wsgi.version"] == (1, 0)
+        assert environ["SCRIPT_NAME"] == ""
+        assert environ["QUERY_STRING"] == ""
+
+    def test_url_scheme_https_when_ssl_context_set(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.server.ssl_context = mocker.MagicMock()
+        environ = handler.make_environ()
+        assert environ["wsgi.url_scheme"] == "https"
+
+    def test_client_address_none_uses_local(self, mocker):
+        handler = self._make_handler(mocker, client_address=None)
+        handler.client_address = None
+        environ = handler.make_environ()
+        assert handler.client_address == ("<local>", 0)
+
+    def test_client_address_string_gets_port_zero(self, mocker):
+        handler = self._make_handler(mocker, client_address="/tmp/my.sock")
+        environ = handler.make_environ()
+        assert handler.client_address == ("/tmp/my.sock", 0)
+
+    def test_path_with_netloc_no_scheme_prepends_netloc(self, mocker):
+        # "//example.com/path" is parsed such that netloc="example.com", path="/path", scheme=""
+        handler = self._make_handler(mocker, path="//example.com/path")
+        environ = handler.make_environ()
+        assert environ["PATH_INFO"] == "/example.com/path"
+
+    def test_path_with_query_string(self, mocker):
+        handler = self._make_handler(mocker, path="/search?q=hello&lang=en")
+        environ = handler.make_environ()
+        assert environ["QUERY_STRING"] == "q=hello&lang=en"
+        assert environ["PATH_INFO"] == "/search"
+
+    def test_header_with_underscore_is_skipped(self, mocker):
+        handler = self._make_handler(mocker, headers={"X_Bad_Header": "should-skip"})
+        environ = handler.make_environ()
+        assert "HTTP_X_BAD_HEADER" not in environ
+
+    def test_regular_header_added_as_http_key(self, mocker):
+        handler = self._make_handler(mocker, headers={"X-Custom-Header": "myvalue"})
+        environ = handler.make_environ()
+        assert environ["HTTP_X_CUSTOM_HEADER"] == "myvalue"
+
+    def test_content_type_header_not_prefixed(self, mocker):
+        handler = self._make_handler(mocker, headers={"Content-Type": "application/json"})
+        environ = handler.make_environ()
+        assert environ["CONTENT_TYPE"] == "application/json"
+        assert "HTTP_CONTENT_TYPE" not in environ
+
+    def test_content_length_header_not_prefixed(self, mocker):
+        handler = self._make_handler(mocker, headers={"Content-Length": "42"})
+        environ = handler.make_environ()
+        assert environ["CONTENT_LENGTH"] == "42"
+        assert "HTTP_CONTENT_LENGTH" not in environ
+
+    def test_duplicate_http_header_values_joined(self, mocker):
+        from http.client import HTTPMessage
+
+        handler = self._make_handler(mocker)
+        msg = HTTPMessage()
+        msg["Accept"] = "text/html"
+        msg["Accept"] = "application/json"
+        handler.headers = msg
+        environ = handler.make_environ()
+        assert "text/html" in environ["HTTP_ACCEPT"]
+        assert "application/json" in environ["HTTP_ACCEPT"]
+
+    def test_chunked_transfer_encoding_wraps_input(self, mocker):
+        handler = self._make_handler(mocker, headers={"Transfer-Encoding": "chunked"})
+        environ = handler.make_environ()
+        assert environ.get("wsgi.input_terminated") is True
+        assert isinstance(environ["wsgi.input"], serving.DechunkedInput)
+
+    def test_absolute_url_sets_http_host(self, mocker):
+        handler = self._make_handler(mocker, path="http://example.com/page")
+        environ = handler.make_environ()
+        assert environ["HTTP_HOST"] == "example.com"
+
+    def test_ssl_getpeercert_value_error_logs_error(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.connection.getpeercert.side_effect = ValueError("not ready")
+        environ = handler.make_environ()
+        handler.server.log.assert_called_with("error", "Cannot fetch SSL peer certificate info")
+
+    def test_ssl_getpeercert_attribute_error_is_ignored(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.connection.getpeercert.side_effect = AttributeError
+        # Should not raise, no SSL_CLIENT_CERT in environ
+        environ = handler.make_environ()
+        assert "SSL_CLIENT_CERT" not in environ
+
+    def test_ssl_cert_added_when_present(self, mocker):
+        import ssl as ssl_module
+
+        handler = self._make_handler(mocker)
+        # Provide a real DER-encoded cert bytes (self-signed minimal fixture)
+        # Use a mock that returns valid PEM from ssl.DER_cert_to_PEM_cert
+        fake_der = b"\x00" * 10
+        handler.connection.getpeercert.side_effect = None
+        handler.connection.getpeercert.return_value = fake_der
+        mocker.patch("werkzeug.serving.ssl.DER_cert_to_PEM_cert", return_value="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n")
+        environ = handler.make_environ()
+        assert "SSL_CLIENT_CERT" in environ
+
+    def test_ssl_getpeercert_returns_none_no_cert(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.connection.getpeercert.side_effect = None
+        handler.connection.getpeercert.return_value = None
+        environ = handler.make_environ()
+        assert "SSL_CLIENT_CERT" not in environ
+
+    def test_header_value_crlf_stripped(self, mocker):
+        from http.client import HTTPMessage
+
+        handler = self._make_handler(mocker)
+        msg = HTTPMessage()
+        # Manually set a raw header value with CRLF
+        msg["X-Test"] = "value\r\nsecond"
+        handler.headers = msg
+        environ = handler.make_environ()
+        assert "\r\n" not in environ.get("HTTP_X_TEST", "")
+
+    def test_encoded_path_is_unquoted(self, mocker):
+        handler = self._make_handler(mocker, path="/hello%20world")
+        environ = handler.make_environ()
+        assert environ["PATH_INFO"] == "/hello world"
+
+    def test_returns_wsgi_environ_dict(self, mocker):
+        handler = self._make_handler(mocker)
+        environ = handler.make_environ()
+        assert isinstance(environ, dict)
+        assert "wsgi.input" in environ
+        assert "wsgi.errors" in environ
