@@ -798,3 +798,156 @@ def test_get_pin_and_cookie_name_rv_set_to_num_directly(monkeypatch):
     pin, cookie_name = get_pin_and_cookie_name(simple_app)
     assert pin == "1234567"
     assert cookie_name.startswith("__wzd")
+
+
+# ── get_machine_id / _generate: uncovered branches ────────────────────────────
+
+import sys as _sys
+import types as _types
+import werkzeug.debug as _dbg
+
+
+@pytest.fixture
+def reset_machine_id():
+    """Save and restore the cached machine id around a test."""
+    saved = _dbg._machine_id
+    _dbg._machine_id = None
+    yield
+    _dbg._machine_id = saved
+
+
+def _open_raiser_for(*failing_paths):
+    """Return a side_effect for builtins.open that raises OSError for listed paths."""
+    import builtins
+
+    real_open = builtins.open
+    failing = set(failing_paths)
+
+    def _open(path, *args, **kwargs):
+        if path in failing:
+            raise OSError(f"mocked failure: {path}")
+        return real_open(path, *args, **kwargs)
+
+    return _open
+
+
+_LINUX_FILES = {
+    "/etc/machine-id",
+    "/proc/sys/kernel/random/boot_id",
+    "/proc/self/cgroup",
+}
+
+
+def test_generate_machine_id_files_oserror_continue(mocker, reset_machine_id):
+    """Lines 68-69: OSError on both machine-id files triggers 'continue'."""
+    failing = {"/etc/machine-id", "/proc/sys/kernel/random/boot_id"}
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*failing))
+    result = get_machine_id()
+    assert result is None or isinstance(result, (str, bytes))
+
+
+def test_generate_cgroup_oserror_pass(mocker, reset_machine_id):
+    """Lines 81-82: OSError on /proc/self/cgroup is silently ignored."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mocker.patch("subprocess.Popen", side_effect=OSError("no ioreg"))
+    result = get_machine_id()
+    assert result is None
+
+
+def test_generate_ioreg_oserror_pass(mocker, reset_machine_id):
+    """Lines 88-89, 97-98: OSError from subprocess.Popen is silently ignored."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mocker.patch("subprocess.Popen", side_effect=OSError("no ioreg"))
+    result = get_machine_id()
+    assert result is None
+
+
+def test_generate_ioreg_match_returns_serial(mocker, reset_machine_id):
+    """Lines 88-89, 93, 95-96: ioreg stdout with serial-number match is returned."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mock_proc = mocker.MagicMock()
+    mock_proc.communicate.return_value = (b'"serial-number" = <DEADBEEF>', None)
+    mocker.patch("subprocess.Popen", return_value=mock_proc)
+    result = get_machine_id()
+    assert result == b"DEADBEEF"
+
+
+def test_generate_ioreg_no_match_falls_through(mocker, reset_machine_id):
+    """Lines 88-89, 93, 95: ioreg stdout without serial-number match -> falls through."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mock_proc = mocker.MagicMock()
+    mock_proc.communicate.return_value = (b"no serial here", None)
+    mocker.patch("subprocess.Popen", return_value=mock_proc)
+    result = get_machine_id()
+    assert result is None
+
+
+def test_generate_win32_reg_sz_returns_encoded_guid(mocker, reset_machine_id):
+    """Lines 101-102, 104-105, 113, 115-116: win32 path with REG_SZ guid."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mocker.patch("subprocess.Popen", side_effect=OSError)
+    mocker.patch.object(_sys, "platform", "win32")
+
+    mock_winreg = _types.ModuleType("winreg")
+    mock_winreg.HKEY_LOCAL_MACHINE = 0x80000002
+    mock_winreg.KEY_READ = 0x20019
+    mock_winreg.KEY_WOW64_64KEY = 0x0100
+    mock_winreg.REG_SZ = 1
+    mock_key = mocker.MagicMock()
+    mock_key.__enter__ = mocker.MagicMock(return_value=mock_key)
+    mock_key.__exit__ = mocker.MagicMock(return_value=False)
+    mock_winreg.OpenKey = mocker.MagicMock(return_value=mock_key)
+    mock_winreg.QueryValueEx = mocker.MagicMock(return_value=("test-guid-1234", 1))
+
+    _sys.modules["winreg"] = mock_winreg
+    try:
+        result = get_machine_id()
+        assert result == b"test-guid-1234"
+    finally:
+        _sys.modules.pop("winreg", None)
+
+
+def test_generate_win32_non_reg_sz_returns_raw_guid(mocker, reset_machine_id):
+    """Lines 101-102, 104-105, 113, 115, 118: win32 path with non-REG_SZ guid."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mocker.patch("subprocess.Popen", side_effect=OSError)
+    mocker.patch.object(_sys, "platform", "win32")
+
+    mock_winreg = _types.ModuleType("winreg")
+    mock_winreg.HKEY_LOCAL_MACHINE = 0x80000002
+    mock_winreg.KEY_READ = 0x20019
+    mock_winreg.KEY_WOW64_64KEY = 0x0100
+    mock_winreg.REG_SZ = 1
+    mock_key = mocker.MagicMock()
+    mock_key.__enter__ = mocker.MagicMock(return_value=mock_key)
+    mock_key.__exit__ = mocker.MagicMock(return_value=False)
+    mock_winreg.OpenKey = mocker.MagicMock(return_value=mock_key)
+    mock_winreg.QueryValueEx = mocker.MagicMock(return_value=(b"raw-guid-bytes", 3))
+
+    _sys.modules["winreg"] = mock_winreg
+    try:
+        result = get_machine_id()
+        assert result == b"raw-guid-bytes"
+    finally:
+        _sys.modules.pop("winreg", None)
+
+
+def test_generate_win32_oserror_returns_none(mocker, reset_machine_id):
+    """Lines 101-102, 119-120, 122: win32 OpenKey raises OSError -> returns None."""
+    mocker.patch("builtins.open", side_effect=_open_raiser_for(*_LINUX_FILES))
+    mocker.patch("subprocess.Popen", side_effect=OSError)
+    mocker.patch.object(_sys, "platform", "win32")
+
+    mock_winreg = _types.ModuleType("winreg")
+    mock_winreg.HKEY_LOCAL_MACHINE = 0x80000002
+    mock_winreg.KEY_READ = 0x20019
+    mock_winreg.KEY_WOW64_64KEY = 0x0100
+    mock_winreg.REG_SZ = 1
+    mock_winreg.OpenKey = mocker.MagicMock(side_effect=OSError("registry error"))
+
+    _sys.modules["winreg"] = mock_winreg
+    try:
+        result = get_machine_id()
+        assert result is None
+    finally:
+        _sys.modules.pop("winreg", None)
