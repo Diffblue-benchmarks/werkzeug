@@ -691,6 +691,30 @@ class TestMapAdapterPartialBuild:
         result = adapter._partial_build("item", {}, None, True)
         assert result is not None
 
+    def test_host_matching_returns_rv_when_host_matches_server_name(self):
+        m = Map(
+            [Rule("/page", endpoint="page", host="example.com")],
+            host_matching=True,
+        )
+        adapter = m.bind("example.com")
+        result = adapter._partial_build("page", {}, "GET", True)
+        assert result is not None
+        host, path, websocket = result
+        assert host == "example.com"
+        assert "page" in path
+
+    def test_host_matching_sets_first_match_when_host_does_not_match_server_name(self):
+        m = Map(
+            [Rule("/page", endpoint="page", host="other.com")],
+            host_matching=True,
+        )
+        adapter = m.bind("example.com")
+        result = adapter._partial_build("page", {}, "GET", True)
+        # The host does not match the server name, so first_match is set and returned
+        assert result is not None
+        host, path, websocket = result
+        assert host == "other.com"
+
 
 # ---------------------------------------------------------------------------
 # MapAdapter.build
