@@ -752,3 +752,41 @@ def test_rule_repr_bound_with_variable():
     r.bind(m)
     result = repr(r)
     assert "<id>" in result
+
+
+# --- Rule._parse_rule ---
+
+def test_parse_rule_path_converter_sets_final():
+    """Path converter (part_isolating=False) causes final=True in the yielded part."""
+    rule = Rule("/<path:name>", endpoint="test")
+    Map([rule])
+    # The last _part is the path-converter segment; it should be final
+    dynamic_parts = [p for p in rule._parts if not p.static]
+    assert len(dynamic_parts) == 1
+    assert dynamic_parts[0].final is True
+
+
+def test_parse_rule_path_converter_with_trailing_slash_yields_suffixed_part():
+    """Rule ending in /<path:var>/ yields a suffixed RulePart and a trailing empty part."""
+    rule = Rule("/<path:name>/", endpoint="test")
+    Map([rule])
+    suffixed_parts = [p for p in rule._parts if p.suffixed]
+    assert len(suffixed_parts) == 1
+    # The suffixed part content should contain the redirect-capable regex
+    assert "(?<!/)" in suffixed_parts[0].content
+    # A trailing empty static part is yielded after the suffixed part (line 694)
+    trailing = [p for p in rule._parts if p.content == "" and p.static and not p.suffixed]
+    assert len(trailing) >= 1
+
+
+def test_parse_rule_path_converter_trailing_slash_slash_in_content():
+    """Slash after a non-part-isolating converter is added to content (line 646)."""
+    rule_with_slash = Rule("/<path:name>/", endpoint="test")
+    rule_no_slash = Rule("/<path:name>", endpoint="test")
+    Map([rule_with_slash])
+    Map([rule_no_slash])
+    suffixed_with = [p for p in rule_with_slash._parts if p.suffixed]
+    suffixed_without = [p for p in rule_no_slash._parts if p.suffixed]
+    # trailing slash variant should produce a suffixed part; no-slash should not
+    assert len(suffixed_with) == 1
+    assert len(suffixed_without) == 0
