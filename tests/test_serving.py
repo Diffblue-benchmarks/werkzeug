@@ -1142,3 +1142,96 @@ class TestExecuteFunction:
 
         assert response.status == 413
         assert body == b"big!"
+
+
+# ---- WSGIRequestHandler.start_response closure tests ----
+
+
+class TestStartResponse:
+    """Integration tests targeting the start_response closure inside run_wsgi."""
+
+    def _make_server_and_request(self, app):
+        """Create a server, handle one request in a thread, return the response."""
+        srv = make_server("127.0.0.1", 0, app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=_serve_one_request, args=(srv,))
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            body = response.read()
+            conn.close()
+        finally:
+            t.join(timeout=5)
+            srv.server_close()
+        return response, body
+
+    def test_start_response_sets_status_and_headers(self):
+        """start_response sets status/headers and returns write callable (lines 324-326)."""
+        def app(environ, start_response):
+            write = start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "2")])
+            assert callable(write)
+            return [b"OK"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert body == b"OK"
+
+    def test_start_response_with_exc_info_headers_not_sent(self):
+        """start_response with exc_info when headers not yet sent: clears exc_info and updates status (lines 316-321, 324-326)."""
+        def app(environ, start_response):
+            # First call to set headers
+            start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "5")])
+            # Capture exc_info before headers are sent
+            try:
+                raise ValueError("original error")
+            except ValueError:
+                exc = sys.exc_info()
+            # Call again with exc_info; headers_sent is False so should NOT re-raise
+            start_response(
+                "500 Internal Server Error",
+                [("Content-Type", "text/plain"), ("Content-Length", "5")],
+                exc,
+            )
+            return [b"Error"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 500
+        assert body == b"Error"
+
+    def test_start_response_with_exc_info_headers_already_sent(self):
+        """start_response with exc_info after headers sent raises the original exception (line 319)."""
+        caught = []
+
+        def app(environ, start_response):
+            write = start_response(
+                "200 OK",
+                [("Content-Type", "text/plain"), ("Content-Length", "5")],
+            )
+            write(b"hello")  # triggers headers_sent
+            try:
+                raise ValueError("original error")
+            except ValueError:
+                exc = sys.exc_info()
+            try:
+                # headers_sent is True: start_response must re-raise ValueError
+                start_response("500 Error", [], exc)
+            except ValueError as e:
+                caught.append(str(e))
+            return []
+
+        response, body = self._make_server_and_request(app)
+        assert caught == ["original error"]
+
+    def test_start_response_double_call_without_exc_info_raises(self):
+        """Calling start_response twice without exc_info raises AssertionError (lines 322-323)."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            # Second call with no exc_info and headers_set already → AssertionError
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b""]
+
+        # The AssertionError is caught by run_wsgi; it falls back to InternalServerError
+        response, body = self._make_server_and_request(app)
+        assert response.status == 500
