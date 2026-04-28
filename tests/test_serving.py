@@ -1,0 +1,528 @@
+"""Tests for werkzeug.serving module."""
+from __future__ import annotations
+
+import io
+import os
+import socket
+import ssl
+import sys
+
+import pytest
+
+import werkzeug.serving as serving
+from werkzeug.serving import (
+    DechunkedInput,
+    _ansi_style,
+    get_interface_ip,
+    get_sockaddr,
+    is_running_from_reloader,
+    is_ssl_error,
+    make_server,
+    select_address_family,
+)
+
+
+# ---- DechunkedInput tests ----
+
+
+def make_chunked_stream(chunks):
+    """Build a chunked-encoding byte stream from a list of chunks."""
+    buf = b""
+    for chunk in chunks:
+        buf += f"{len(chunk):x}\r\n".encode()
+        buf += chunk
+        buf += b"\r\n"
+    buf += b"0\r\n\r\n"
+    return io.BytesIO(buf)
+
+
+class TestDechunkedInput:
+    def test_init_sets_attributes(self):
+        rfile = io.BytesIO(b"")
+        d = DechunkedInput(rfile)
+        assert d._rfile is rfile
+        assert d._done is False
+        assert d._len == 0
+
+    def test_readable_returns_true(self):
+        d = DechunkedInput(io.BytesIO(b""))
+        assert d.readable() is True
+
+    def test_read_chunk_len_valid(self):
+        rfile = io.BytesIO(b"1a\r\n")
+        d = DechunkedInput(rfile)
+        assert d.read_chunk_len() == 0x1A
+
+    def test_read_chunk_len_invalid_raises_oserror(self):
+        rfile = io.BytesIO(b"xyz\r\n")
+        d = DechunkedInput(rfile)
+        with pytest.raises(OSError, match="Invalid chunk header"):
+            d.read_chunk_len()
+
+    def test_read_chunk_len_negative_raises_oserror(self):
+        rfile = io.BytesIO(b"-1\r\n")
+        d = DechunkedInput(rfile)
+        with pytest.raises(OSError, match="Negative chunk length"):
+            d.read_chunk_len()
+
+    def test_readinto_single_chunk(self):
+        data = b"hello"
+        stream = make_chunked_stream([data])
+        d = DechunkedInput(stream)
+        buf = bytearray(10)
+        n = d.readinto(buf)
+        assert n == 5
+        assert buf[:5] == data
+
+    def test_readinto_multiple_chunks(self):
+        stream = make_chunked_stream([b"hello", b" world"])
+        d = DechunkedInput(stream)
+        buf = bytearray(20)
+        n = d.readinto(buf)
+        assert buf[:n] == b"hello world"
+
+    def test_readinto_empty_final_chunk(self):
+        stream = make_chunked_stream([b""])
+        d = DechunkedInput(stream)
+        buf = bytearray(10)
+        n = d.readinto(buf)
+        assert n == 0
+        assert d._done is True
+
+    def test_readinto_buf_smaller_than_chunk(self):
+        stream = make_chunked_stream([b"hello world"])
+        d = DechunkedInput(stream)
+        buf = bytearray(5)
+        n = d.readinto(buf)
+        assert n == 5
+        assert buf[:5] == b"hello"
+
+    def test_readinto_missing_terminator_raises(self):
+        # Build a stream with a bad terminator
+        rfile = io.BytesIO(b"5\r\nhello!!!")
+        d = DechunkedInput(rfile)
+        buf = bytearray(10)
+        with pytest.raises(OSError, match="Missing chunk terminating newline"):
+            d.readinto(buf)
+
+    def test_read_returns_bytes(self):
+        stream = make_chunked_stream([b"test"])
+        d = DechunkedInput(stream)
+        result = d.read(4)
+        assert result == b"test"
+
+
+# ---- _ansi_style tests ----
+
+
+class TestAnsiStyle:
+    def test_no_style_flag_returns_value(self):
+        original = serving._log_add_style
+        serving._log_add_style = False
+        try:
+            result = _ansi_style("hello", "bold")
+            assert result == "hello"
+        finally:
+            serving._log_add_style = original
+
+    def test_with_style_adds_codes(self):
+        original = serving._log_add_style
+        serving._log_add_style = True
+        try:
+            result = _ansi_style("hello", "bold")
+            assert "\x1b[" in result
+            assert "hello" in result
+            assert result.endswith("\x1b[0m")
+        finally:
+            serving._log_add_style = original
+
+    def test_multiple_styles(self):
+        original = serving._log_add_style
+        serving._log_add_style = True
+        try:
+            result = _ansi_style("hello", "bold", "red")
+            assert result.count("\x1b[") >= 2
+        finally:
+            serving._log_add_style = original
+
+
+# ---- select_address_family tests ----
+
+
+class TestSelectAddressFamily:
+    def test_unix_socket(self):
+        result = select_address_family("unix:///tmp/test.sock", 0)
+        assert result == socket.AF_UNIX
+
+    def test_ipv6_host(self):
+        result = select_address_family("::1", 8080)
+        assert result == socket.AF_INET6
+
+    def test_ipv4_host(self):
+        result = select_address_family("127.0.0.1", 8080)
+        assert result == socket.AF_INET
+
+    def test_localhost(self):
+        result = select_address_family("localhost", 8080)
+        assert result == socket.AF_INET
+
+
+# ---- get_sockaddr tests ----
+
+
+class TestGetSockaddr:
+    def test_ipv4(self):
+        result = get_sockaddr("127.0.0.1", 8080, socket.AF_INET)
+        assert result[1] == 8080
+
+    def test_gaierror_returns_host_port(self):
+        result = get_sockaddr("invalid-host-xyz", 9999, socket.AF_INET)
+        assert result == ("invalid-host-xyz", 9999)
+
+    @pytest.mark.skipif(
+        not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not available"
+    )
+    def test_unix_socket(self):
+        result = get_sockaddr("unix:///tmp/test.sock", 0, socket.AF_UNIX)
+        assert isinstance(result, str)
+        assert result.endswith("tmp/test.sock")
+
+
+# ---- is_ssl_error tests ----
+
+
+class TestIsSslError:
+    def test_with_ssl_error(self):
+        try:
+            err = ssl.SSLError("test ssl error")
+            assert is_ssl_error(err) is True
+        except AttributeError:
+            pytest.skip("ssl not available")
+
+    def test_with_regular_exception(self):
+        err = OSError("not ssl")
+        assert is_ssl_error(err) is False
+
+    def test_with_current_exception(self):
+        try:
+            raise ssl.SSLError("test")
+        except ssl.SSLError:
+            assert is_ssl_error() is True
+
+    def test_no_exception_returns_false(self):
+        assert is_ssl_error(None) is False
+
+
+# ---- is_running_from_reloader tests ----
+
+
+class TestIsRunningFromReloader:
+    def test_not_in_reloader(self, monkeypatch):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        assert is_running_from_reloader() is False
+
+    def test_in_reloader(self, monkeypatch):
+        monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+        assert is_running_from_reloader() is True
+
+    def test_wrong_value(self, monkeypatch):
+        monkeypatch.setenv("WERKZEUG_RUN_MAIN", "false")
+        assert is_running_from_reloader() is False
+
+
+# ---- get_interface_ip tests ----
+
+
+class TestGetInterfaceIp:
+    def test_ipv4_returns_string(self):
+        result = get_interface_ip(socket.AF_INET)
+        assert isinstance(result, str)
+
+    def test_ipv6_returns_string(self):
+        result = get_interface_ip(socket.AF_INET6)
+        assert isinstance(result, str)
+
+
+# ---- make_server tests ----
+
+
+def simple_app(environ, start_response):
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"Hello"]
+
+
+class TestMakeServer:
+    def test_basic_server(self):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        try:
+            assert isinstance(srv, serving.BaseWSGIServer)
+        finally:
+            srv.server_close()
+
+    def test_threaded_server(self):
+        srv = make_server("127.0.0.1", 0, simple_app, threaded=True)
+        try:
+            assert isinstance(srv, serving.ThreadedWSGIServer)
+        finally:
+            srv.server_close()
+
+    def test_threaded_and_processes_raises(self):
+        with pytest.raises(ValueError, match="Cannot have"):
+            make_server("127.0.0.1", 0, simple_app, threaded=True, processes=2)
+
+    @pytest.mark.skipif(not serving.can_fork, reason="Forking not supported")
+    def test_forking_server(self):
+        srv = make_server("127.0.0.1", 0, simple_app, processes=2)
+        try:
+            assert isinstance(srv, serving.ForkingWSGIServer)
+        finally:
+            srv.server_close()
+
+    def test_server_log(self, capsys):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        try:
+            srv.log("info", "test message %s", "arg")
+        finally:
+            srv.server_close()
+
+    def test_server_version_set(self):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        try:
+            assert "Werkzeug" in srv._server_version
+        finally:
+            srv.server_close()
+
+    def test_log_startup_http(self, capsys):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        try:
+            srv.log_startup()
+        finally:
+            srv.server_close()
+
+    def test_log_startup_all_addresses(self, capsys):
+        srv = make_server("0.0.0.0", 0, simple_app)
+        try:
+            srv.log_startup()
+        finally:
+            srv.server_close()
+
+    def test_log_startup_ipv6(self, capsys):
+        try:
+            srv = make_server("::", 0, simple_app)
+            try:
+                srv.log_startup()
+            finally:
+                srv.server_close()
+        except OSError:
+            pytest.skip("IPv6 not available")
+
+
+# ---- BaseWSGIServer handle_error tests ----
+
+
+class TestBaseWSGIServerHandleError:
+    def test_handle_error_passthrough(self):
+        srv = make_server("127.0.0.1", 0, simple_app, passthrough_errors=True)
+        try:
+            with pytest.raises(RuntimeError):
+                try:
+                    raise RuntimeError("test")
+                except RuntimeError:
+                    srv.handle_error(None, ("127.0.0.1", 0))
+        finally:
+            srv.server_close()
+
+    def test_handle_error_no_passthrough(self):
+        srv = make_server("127.0.0.1", 0, simple_app, passthrough_errors=False)
+        try:
+            try:
+                raise RuntimeError("test")
+            except RuntimeError:
+                # Should call super, not raise
+                srv.handle_error(None, ("127.0.0.1", 0))
+        finally:
+            srv.server_close()
+
+
+# ---- run_simple validation tests ----
+
+
+class TestRunSimpleValidation:
+    def test_port_must_be_int(self):
+        with pytest.raises(TypeError, match="port must be an integer"):
+            serving.run_simple("localhost", "8080", simple_app)  # type: ignore
+
+
+# ---- WSGIRequestHandler tests using mocker ----
+
+
+class TestWSGIRequestHandlerAddressString:
+    def _make_handler(self, mocker):
+        """Create a WSGIRequestHandler without calling __init__."""
+        handler = serving.WSGIRequestHandler.__new__(serving.WSGIRequestHandler)
+        return handler
+
+    def test_address_string_with_environ(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.environ = {"REMOTE_ADDR": "192.168.1.1"}
+        assert handler.address_string() == "192.168.1.1"
+
+    def test_address_string_no_client_address(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.environ = None
+        handler.client_address = None
+        assert handler.address_string() == "<local>"
+
+    def test_address_string_from_client_address(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.environ = None
+        handler.client_address = ("10.0.0.1", 1234)
+        assert handler.address_string() == "10.0.0.1"
+
+    def test_port_integer(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 5678)
+        assert handler.port_integer() == 5678
+
+    def test_getattr_do_method(self, mocker):
+        handler = self._make_handler(mocker)
+        result = handler.__getattr__("do_GET")
+        assert result == handler.run_wsgi
+
+    def test_getattr_non_do_raises(self, mocker):
+        handler = self._make_handler(mocker)
+        with pytest.raises(AttributeError):
+            handler.__getattr__("nonexistent_attr")
+
+    def test_log_error(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.environ = None
+        handler.client_address = ("127.0.0.1", 1234)
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_error("error %s", "msg")
+        mock_log.assert_called_once_with("error", "error %s", "msg")
+
+    def test_log_message(self, mocker):
+        handler = self._make_handler(mocker)
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_message("info %s", "val")
+        mock_log.assert_called_once_with("info", "info %s", "val")
+
+    def test_connection_dropped_does_nothing(self, mocker):
+        handler = self._make_handler(mocker)
+        # Should not raise
+        handler.connection_dropped(OSError("dropped"))
+
+    def test_log_request_200(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/test"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(200, 100)
+        mock_log.assert_called_once()
+
+    def test_log_request_404(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/missing"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(404, 0)
+        mock_log.assert_called_once()
+
+    def test_log_request_304(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/cached"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(304, 0)
+        mock_log.assert_called_once()
+
+    def test_log_request_301(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/redirect"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(301, 0)
+        mock_log.assert_called_once()
+
+    def test_log_request_500(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/error"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(500, 0)
+        mock_log.assert_called_once()
+
+    def test_log_request_100(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/continue"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(100, 0)
+        mock_log.assert_called_once()
+
+    def test_log_request_401(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        handler.path = "/secret"
+        handler.command = "GET"
+        handler.request_version = "HTTP/1.1"
+        mock_log = mocker.patch.object(handler, "log")
+        handler.log_request(401, 0)
+        mock_log.assert_called_once()
+
+    def test_log_method(self, mocker):
+        handler = self._make_handler(mocker)
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.environ = None
+        mock_internal_log = mocker.patch("werkzeug.serving._log")
+        mocker.patch.object(
+            handler, "log_date_time_string", return_value="01/Jan/2024:00:00:00 +0000"
+        )
+        handler.log("info", "test message %s", "arg")
+        mock_internal_log.assert_called_once()
+
+
+class TestWSGIRequestHandlerWithServer:
+    """Tests that require a real server."""
+
+    def test_server_version_property(self):
+        srv = make_server("127.0.0.1", 0, simple_app)
+        try:
+            handler = serving.WSGIRequestHandler.__new__(serving.WSGIRequestHandler)
+            handler.server = srv
+            assert "Werkzeug" in handler.server_version
+        finally:
+            srv.server_close()
+
+    def test_make_server_with_fd(self):
+        """Test that make_server accepts fd parameter."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        fd = sock.fileno()
+        srv = make_server("127.0.0.1", 0, simple_app, fd=fd)
+        try:
+            assert isinstance(srv, serving.BaseWSGIServer)
+        finally:
+            srv.server_close()
+            sock.close()
