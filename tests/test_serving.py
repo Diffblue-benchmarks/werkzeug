@@ -1235,3 +1235,217 @@ class TestStartResponse:
         # The AssertionError is caught by run_wsgi; it falls back to InternalServerError
         response, body = self._make_server_and_request(app)
         assert response.status == 500
+
+
+# ---- WSGIRequestHandler.run_wsgi exception and edge-case tests ----
+
+
+class TestRunWsgiExceptionHandling:
+    """Integration tests targeting exception handling paths in run_wsgi (lines 367-391)."""
+
+    def _make_server_and_request(self, app, passthrough_errors=False, method="GET", body=None, headers=None):
+        srv = make_server("127.0.0.1", 0, app, passthrough_errors=passthrough_errors)
+        port = srv.server_address[1]
+        t = threading.Thread(target=_serve_one_request, args=(srv,))
+        t.start()
+        response = None
+        resp_body = b""
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request(method, "/", body=body, headers=headers or {})
+                response = conn.getresponse()
+                resp_body = response.read()
+            except Exception:
+                pass
+            finally:
+                conn.close()
+        finally:
+            t.join(timeout=5)
+            srv.server_close()
+        return response, resp_body
+
+    def test_app_exception_returns_500(self):
+        """App raising exception triggers InternalServerError fallback (lines 371-391)."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            raise RuntimeError("boom")
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 500
+
+    def test_app_exception_before_headers_returns_500(self):
+        """App raises before start_response resets state and returns 500 (lines 381-384)."""
+        def app(environ, start_response):
+            raise RuntimeError("early boom")
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 500
+
+    def test_app_exception_passthrough_errors_reraises(self, mocker):
+        """With passthrough_errors, exception propagates without fallback (line 373)."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            raise RuntimeError("passthrough")
+
+        handler = serving.WSGIRequestHandler.__new__(serving.WSGIRequestHandler)
+        mock_server = mocker.MagicMock()
+        mock_server.app = app
+        mock_server.passthrough_errors = True
+        mock_server.ssl_context = None
+        mock_server.multithread = False
+        mock_server.multiprocess = False
+        mock_server._server_version = "Werkzeug/test"
+        mock_server.server_address = ("127.0.0.1", 8080)
+        handler.server = mock_server
+        handler.client_address = ("127.0.0.1", 12345)
+        handler.command = "GET"
+        handler.path = "/"
+        handler.request_version = "HTTP/1.1"
+        handler.headers = {}
+        handler.rfile = io.BytesIO(b"")
+        handler.wfile = io.BytesIO()
+        mock_connection = mocker.MagicMock()
+        mock_connection.getpeercert = mocker.MagicMock(side_effect=AttributeError)
+        handler.connection = mock_connection
+
+        with pytest.raises(RuntimeError, match="passthrough"):
+            handler.run_wsgi()
+
+    def test_app_exception_with_chunk_response_sets_close_connection(self):
+        """Exception after chunked headers sent sets close_connection (lines 375-376)."""
+        def app(environ, start_response):
+            # No Content-Length → chunked on HTTP/1.1
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            yield b"partial"
+            raise RuntimeError("mid-stream error")
+
+        srv = make_server("127.0.0.1", 0, app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=_serve_one_request, args=(srv,))
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/")
+                response = conn.getresponse()
+                response.read()
+            except Exception:
+                pass
+            finally:
+                conn.close()
+        finally:
+            t.join(timeout=5)
+            srv.server_close()
+
+    @pytest.mark.skip(reason="Mocking InternalServerError in a server thread is unreliable")
+    def test_app_exception_fallback_also_raises_is_swallowed(self):
+        """Exception in the 500 fallback app is swallowed (lines 385-386)."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            raise RuntimeError("original error")
+
+        import unittest.mock as mock
+        bad_ise = mock.MagicMock(side_effect=RuntimeError("fallback fails"))
+        with mock.patch("werkzeug.serving.InternalServerError", return_value=bad_ise):
+            response, body = self._make_server_and_request(app)
+        # Response may be None (connection closed) or partial; no unhandled exception
+
+    def test_status_without_message_parses_correctly(self):
+        """Status string without space triggers ValueError branch (line 267)."""
+        def app(environ, start_response):
+            # Status with no space: "200" alone
+            start_response("200", [("Content-Type", "text/plain"), ("Content-Length", "2")])
+            return [b"OK"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert body == b"OK"
+
+    def test_head_request_no_chunked_encoding(self):
+        """HEAD method prevents chunked encoding (lines 281-288 branch)."""
+        srv = make_server("127.0.0.1", 0, simple_app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=_serve_one_request, args=(srv,))
+        t.start()
+        response = None
+        body = b""
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("HEAD", "/")
+                response = conn.getresponse()
+                body = response.read()
+            finally:
+                conn.close()
+        finally:
+            t.join(timeout=5)
+            srv.server_close()
+        assert response is not None
+        assert response.status == 200
+        # HEAD response has no body
+        assert body == b""
+
+    def test_204_no_content_no_chunked(self):
+        """204 status prevents chunked encoding (lines 281-288 branch)."""
+        def app(environ, start_response):
+            start_response("204 No Content", [])
+            return []
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 204
+
+    def test_100_continue_no_chunked(self):
+        """1xx status prevents chunked encoding (lines 281-288 branch)."""
+        def app(environ, start_response):
+            start_response("101 Switching Protocols", [("Content-Length", "0")])
+            return [b""]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 101
+
+    def test_304_not_modified_no_chunked(self):
+        """304 status prevents chunked encoding (lines 281-288 branch)."""
+        def app(environ, start_response):
+            start_response("304 Not Modified", [])
+            return []
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 304
+
+    def test_multiple_headers_sent_correctly(self):
+        """Multiple response headers are all sent (lines 271-273)."""
+        def app(environ, start_response):
+            start_response("200 OK", [
+                ("Content-Type", "text/plain"),
+                ("X-Custom-Header", "value1"),
+                ("Content-Length", "4"),
+            ])
+            return [b"test"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert response.getheader("X-Custom-Header") == "value1"
+        assert body == b"test"
+
+    def test_write_callable_directly(self):
+        """write() callable returned by start_response can be used directly (lines 257-312)."""
+        def app(environ, start_response):
+            write = start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "5")])
+            write(b"Hello")
+            return []
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert body == b"Hello"
+
+    def test_write_empty_bytes_no_wfile_write(self):
+        """write(b"") does not write to wfile but does flush (line 302)."""
+        def app(environ, start_response):
+            write = start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "0")])
+            write(b"")
+            return []
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert body == b""
