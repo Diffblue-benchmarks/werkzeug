@@ -749,6 +749,23 @@ class TestMakeConditional:
         r.make_conditional(environ)
         assert "Content-Length" in r.headers
 
+    def test_make_conditional_412_when_if_match_present(self):
+        r = Response(b"hello")
+        r.set_etag("abc123")
+        environ = make_environ(headers={
+            "If-None-Match": '"abc123"',
+            "If-Match": '"other"',
+        })
+        r.make_conditional(environ)
+        assert r.status_code == 412
+
+    def test_make_conditional_calculates_content_length_when_missing(self):
+        r = Response(b"hello")
+        del r.headers["Content-Length"]
+        environ = make_environ()
+        r.make_conditional(environ)
+        assert r.headers.get("Content-Length") == "5"
+
 
 # ---------------------------------------------------------------------------
 # Response.add_etag
