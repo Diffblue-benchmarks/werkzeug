@@ -1019,3 +1019,126 @@ class TestWSGIRequestHandlerHandle:
 
         with pytest.raises(RuntimeError):
             handler.handle()
+
+
+# ---- WSGIRequestHandler.execute (run_wsgi) integration tests ----
+
+
+import http.client
+import threading
+
+
+def _serve_one_request(srv):
+    """Handle exactly one request on the server, then return."""
+    srv.handle_request()
+
+
+class TestExecuteFunction:
+    """Integration tests that exercise the execute() inner function of run_wsgi."""
+
+    def _make_server_and_request(self, app):
+        """Create a server, handle one request in a thread, return the response."""
+        srv = make_server("127.0.0.1", 0, app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=_serve_one_request, args=(srv,))
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            body = response.read()
+            conn.close()
+        finally:
+            t.join(timeout=5)
+            srv.server_close()
+        return response, body
+
+    def test_execute_simple_response(self):
+        """execute() iterates the app, calls write(), sends response body."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "5")])
+            return [b"Hello"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert body == b"Hello"
+
+    def test_execute_empty_body_sends_headers(self):
+        """execute() calls write(b"") when app returns no data to flush headers."""
+        def app(environ, start_response):
+            start_response("204 No Content", [("Content-Length", "0")])
+            return []
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 204
+
+    def test_execute_chunked_response(self):
+        """execute() uses chunked transfer encoding when no Content-Length given."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"chunk1", b"chunk2"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert b"chunk1" in body
+        assert b"chunk2" in body
+
+    def test_execute_calls_close_on_iterator(self):
+        """execute() calls close() on the app iterator if it has one (lines 364-365)."""
+        close_called = []
+
+        class CloseableIterator:
+            def __init__(self):
+                self._data = [b"data"]
+
+            def __iter__(self):
+                return iter(self._data)
+
+            def close(self):
+                close_called.append(True)
+
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", "4")])
+            return CloseableIterator()
+
+        self._make_server_and_request(app)
+        assert close_called, "close() should have been called on the iterator"
+
+    def test_execute_multi_chunk_body(self):
+        """execute() correctly streams multiple chunks with chunked encoding."""
+        def app(environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"part1", b"part2", b"part3"]
+
+        response, body = self._make_server_and_request(app)
+        assert response.status == 200
+        assert body == b"part1part2part3"
+
+    def test_execute_selector_drains_remaining_data(self):
+        """execute() sets up a selector to drain remaining socket data (lines 344-362)."""
+        def app(environ, start_response):
+            start_response("413 Request Entity Too Large", [("Content-Type", "text/plain"), ("Content-Length", "4")])
+            return [b"big!"]
+
+        srv = make_server("127.0.0.1", 0, app)
+        port = srv.server_address[1]
+        t = threading.Thread(target=_serve_one_request, args=(srv,))
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            # Send a request with a body that the app ignores
+            conn.request(
+                "POST",
+                "/",
+                body=b"x" * 1024,
+                headers={"Content-Type": "application/octet-stream", "Content-Length": "1024"},
+            )
+            response = conn.getresponse()
+            body = response.read()
+            conn.close()
+        finally:
+            t.join(timeout=5)
+            srv.server_close()
+
+        assert response.status == 413
+        assert body == b"big!"
