@@ -408,3 +408,35 @@ def test_proxy_iop_bind_f_returns_proxy():
     proxy = LocalProxy(lambda: [1, 2, 3])
     result = proxy + [4]
     assert result == [1, 2, 3, 4]
+
+
+def test_proxy_iop_iadd_modifies_underlying_and_returns_proxy():
+    value = [1, 2, 3]
+    proxy = LocalProxy(lambda: value)
+    proxy += [4]
+    assert value == [1, 2, 3, 4]
+    assert isinstance(proxy, LocalProxy)
+
+
+def test_proxy_iop_isub_modifies_underlying_and_returns_proxy():
+    value = {1, 2, 3}
+    proxy = LocalProxy(lambda: value)
+    proxy -= {2}
+    assert value == {1, 3}
+    assert isinstance(proxy, LocalProxy)
+
+
+def test_proxy_iop_ior_modifies_underlying_and_returns_proxy():
+    value = {1, 2}
+    proxy = LocalProxy(lambda: value)
+    proxy |= {3}
+    assert value == {1, 2, 3}
+    assert isinstance(proxy, LocalProxy)
+
+
+def test_proxy_iop_iand_modifies_underlying_and_returns_proxy():
+    value = {1, 2, 3}
+    proxy = LocalProxy(lambda: value)
+    proxy &= {2, 3}
+    assert value == {2, 3}
+    assert isinstance(proxy, LocalProxy)
