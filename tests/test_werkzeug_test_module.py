@@ -1095,3 +1095,159 @@ def test_cookie_matches_request_path_prefix():
 def test_cookie_matches_request_wrong_path():
     cookie = Cookie._from_response_header("localhost", "/", "k=v; Path=/admin")
     assert cookie._matches_request("localhost", "/users") is False
+
+
+# ---------------------------------------------------------------------------
+# Client.resolve_redirect (uncovered branches)
+# ---------------------------------------------------------------------------
+
+def local_redirect_app(environ, start_response):
+    """Returns a 302 with a relative (host-less) Location header."""
+    if environ["PATH_INFO"] == "/":
+        start_response("302 Found", [("Location", "/target")])
+        return [b""]
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"local target"]
+
+
+def subdomain_redirect_app(environ, start_response):
+    """Redirects to a subdomain."""
+    start_response("302 Found", [("Location", "http://sub.localhost/target")])
+    return [b""]
+
+
+def external_redirect_app(environ, start_response):
+    """Redirects to a completely different host."""
+    start_response("302 Found", [("Location", "http://example.com/target")])
+    return [b""]
+
+
+def script_root_redirect_app(environ, start_response):
+    """Redirects to a path outside the script root."""
+    if environ["PATH_INFO"] == "/page":
+        start_response("302 Found", [("Location", "http://localhost/other")])
+        return [b""]
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"other"]
+
+
+def post_301_redirect_app(environ, start_response):
+    """Redirects a POST with 301 so the client should switch to GET."""
+    if environ["REQUEST_METHOD"] == "POST":
+        start_response("301 Moved Permanently", [("Location", "http://localhost/target")])
+        return [b""]
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"GET target"]
+
+
+def post_302_redirect_app(environ, start_response):
+    """Redirects a POST with 302 so the client should switch to GET."""
+    if environ["REQUEST_METHOD"] == "POST":
+        start_response("302 Found", [("Location", "http://localhost/target")])
+        return [b""]
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"GET target"]
+
+
+def put_303_redirect_app(environ, start_response):
+    """Redirects a PUT with 303 so the client should switch to GET."""
+    if environ["REQUEST_METHOD"] == "PUT":
+        start_response("303 See Other", [("Location", "http://localhost/target")])
+        return [b""]
+    start_response("200 OK", [("Content-Type", "text/plain")])
+    return [b"GET response"]
+
+
+def test_resolve_redirect_local_no_host():
+    """Line 1020: local redirect with no host in Location uses request host."""
+    client = Client(local_redirect_app)
+    response = client.open("/", follow_redirects=True)
+    assert response.status_code == 200
+    assert response.data == b"local target"
+
+
+def test_resolve_redirect_subdomain_not_allowed():
+    """Lines 1024-1026: subdomain redirect raises when allow_subdomain_redirects=False."""
+    client = Client(subdomain_redirect_app, allow_subdomain_redirects=False)
+    with pytest.raises(RuntimeError, match="subdomain redirects is not enabled"):
+        client.open("/", follow_redirects=True)
+
+
+def test_resolve_redirect_subdomain_allowed():
+    """Line 1024-1025: subdomain redirect succeeds when allow_subdomain_redirects=True."""
+    def subdomain_ok_app(environ, start_response):
+        if environ["HTTP_HOST"] == "localhost" and environ["PATH_INFO"] == "/":
+            start_response("302 Found", [("Location", "http://sub.localhost/done")])
+            return [b""]
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"subdomain ok"]
+
+    client = Client(subdomain_ok_app, allow_subdomain_redirects=True)
+    response = client.open("/", follow_redirects=True)
+    assert response.status_code == 200
+    assert response.data == b"subdomain ok"
+
+
+def test_resolve_redirect_external_raises():
+    """Line 1028: redirect to a completely different host raises RuntimeError."""
+    client = Client(external_redirect_app)
+    with pytest.raises(RuntimeError, match="external redirects is not supported"):
+        client.open("/", follow_redirects=True)
+
+
+def test_resolve_redirect_path_not_under_script_root():
+    """Lines 1039-1040: redirect to a path outside the script root clears the root."""
+    client = Client(script_root_redirect_app)
+    # Make a request with script_root=/app so that /other is not under it
+    builder = EnvironBuilder("/page", base_url="http://localhost/app/")
+    response = client.open(builder, follow_redirects=True)
+    assert response.status_code == 200
+    assert response.data == b"other"
+
+
+def test_resolve_redirect_301_post_switches_to_get():
+    """Lines 1047-1058: 301 response to a POST switches the method to GET."""
+    client = Client(post_301_redirect_app)
+    response = client.post("/", data={"key": "value"}, follow_redirects=True)
+    assert response.status_code == 200
+    assert response.data == b"GET target"
+
+
+def test_resolve_redirect_302_post_switches_to_get():
+    """Lines 1047-1058: 302 response to a POST switches the method to GET."""
+    client = Client(post_302_redirect_app)
+    response = client.post("/", data={"key": "value"}, follow_redirects=True)
+    assert response.status_code == 200
+    assert response.data == b"GET target"
+
+
+def test_resolve_redirect_303_put_switches_to_get():
+    """Lines 1047-1058: 303 response to a PUT switches the method to GET."""
+    client = Client(put_303_redirect_app)
+    response = client.put("/", follow_redirects=True)
+    assert response.status_code == 200
+    assert response.data == b"GET response"
+
+
+def test_resolve_redirect_301_post_clears_content_headers():
+    """Lines 1052-1058: 301 POST redirect clears content-related headers."""
+    received_headers = {}
+
+    def inspect_app(environ, start_response):
+        if environ["REQUEST_METHOD"] == "POST":
+            start_response("301 Moved Permanently", [("Location", "http://localhost/target")])
+            return [b""]
+        received_headers["content_type"] = environ.get("CONTENT_TYPE", "")
+        received_headers["content_length"] = environ.get("CONTENT_LENGTH", "")
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return [b"ok"]
+
+    client = Client(inspect_app)
+    client.post(
+        "/",
+        data={"field": "val"},
+        headers={"Content-Encoding": "identity", "Transfer-Encoding": "chunked"},
+        follow_redirects=True,
+    )
+    assert received_headers.get("content_type", "") == ""
+    assert received_headers.get("content_length", "") in ("", "0", None)
