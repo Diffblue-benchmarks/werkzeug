@@ -607,3 +607,69 @@ class TestLimitedStream:
         ls = LimitedStream(NoReadInto(), 5)
         result = ls.read(5)
         assert result == b"xxxxx"
+
+    def test_readinto_within_limit_oserror(self):
+        # Lines 548-550: readinto raises OSError when size <= remaining
+        class ErrorReadInto:
+            def readinto(self, b):
+                raise OSError("stream error")
+
+        ls = LimitedStream(ErrorReadInto(), 10)
+        buf = bytearray(5)  # size(5) <= remaining(10)
+        with pytest.raises(ClientDisconnected):
+            ls.readinto(buf)
+
+    def test_readinto_within_limit_valueerror(self):
+        # Lines 548-550: readinto raises ValueError when size <= remaining
+        class ErrorReadInto:
+            def readinto(self, b):
+                raise ValueError("closed file")
+
+        ls = LimitedStream(ErrorReadInto(), 10)
+        buf = bytearray(5)  # size(5) <= remaining(10)
+        with pytest.raises(ClientDisconnected):
+            ls.readinto(buf)
+
+    def test_readinto_larger_than_remaining_oserror(self):
+        # Lines 557-559: readinto raises OSError when size > remaining (uses temp buffer)
+        class ErrorReadInto:
+            def readinto(self, b):
+                raise OSError("stream error")
+
+        ls = LimitedStream(ErrorReadInto(), 3)
+        buf = bytearray(10)  # size(10) > remaining(3)
+        with pytest.raises(ClientDisconnected):
+            ls.readinto(buf)
+
+    def test_readinto_larger_than_remaining_valueerror(self):
+        # Lines 557-559: readinto raises ValueError when size > remaining (uses temp buffer)
+        class ErrorReadInto:
+            def readinto(self, b):
+                raise ValueError("closed file")
+
+        ls = LimitedStream(ErrorReadInto(), 3)
+        buf = bytearray(10)  # size(10) > remaining(3)
+        with pytest.raises(ClientDisconnected):
+            ls.readinto(buf)
+
+    def test_read_without_readinto_oserror(self):
+        # Lines 567-569: stream.read raises OSError when stream has no readinto
+        class ErrorRead:
+            def read(self, n):
+                raise OSError("stream error")
+
+        ls = LimitedStream(ErrorRead(), 5)
+        buf = bytearray(5)
+        with pytest.raises(ClientDisconnected):
+            ls.readinto(buf)
+
+    def test_read_without_readinto_valueerror(self):
+        # Lines 567-569: stream.read raises ValueError when stream has no readinto
+        class ErrorRead:
+            def read(self, n):
+                raise ValueError("closed file")
+
+        ls = LimitedStream(ErrorRead(), 5)
+        buf = bytearray(5)
+        with pytest.raises(ClientDisconnected):
+            ls.readinto(buf)
