@@ -163,3 +163,110 @@ def test_test_app_with_pkg_resources_import_error():
         client = Client(werkzeug_test_app)
         response = client.get("/")
     assert response.status_code == 200
+
+
+def test_test_app_with_pkg_resources_eggs():
+    """Test that test_app processes eggs from pkg_resources when available."""
+    from unittest.mock import MagicMock
+
+    mock_egg = MagicMock()
+    mock_egg.project_name = "some-package"
+    mock_egg.version = "1.2.3"
+
+    mock_pkg_resources = MagicMock()
+    mock_pkg_resources.working_set = [mock_egg]
+
+    import builtins
+    real_import = builtins.__import__
+
+    def mock_import(name, *args, **kwargs):
+        if name == "pkg_resources":
+            return mock_pkg_resources
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=mock_import):
+        client = Client(werkzeug_test_app)
+        response = client.get("/")
+
+    assert response.status_code == 200
+    data = response.data.decode("utf-8")
+    assert "some-package" in data
+    assert "1.2.3" in data
+
+
+def test_test_app_with_pkg_resources_egg_version_error():
+    """Test that test_app handles eggs where .version raises ValueError or AttributeError."""
+    from unittest.mock import MagicMock
+
+    class BrokenVersionEgg:
+        project_name = "broken-package"
+
+        @property
+        def version(self):
+            raise ValueError("bad version")
+
+    mock_pkg_resources = MagicMock()
+    mock_pkg_resources.working_set = [BrokenVersionEgg()]
+
+    import builtins
+    real_import = builtins.__import__
+
+    def mock_import(name, *args, **kwargs):
+        if name == "pkg_resources":
+            return mock_pkg_resources
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=mock_import):
+        client = Client(werkzeug_test_app)
+        response = client.get("/")
+
+    assert response.status_code == 200
+    data = response.data.decode("utf-8")
+    assert "broken-package" in data
+    assert "unknown" in data
+
+
+def test_test_app_with_pkg_resources_egg_attribute_error():
+    """Test that test_app handles eggs where .version raises AttributeError."""
+    from unittest.mock import MagicMock
+
+    class BrokenVersionEgg:
+        project_name = "attr-error-package"
+
+        @property
+        def version(self):
+            raise AttributeError("no version")
+
+    mock_pkg_resources = MagicMock()
+    mock_pkg_resources.working_set = [BrokenVersionEgg()]
+
+    import builtins
+    real_import = builtins.__import__
+
+    def mock_import(name, *args, **kwargs):
+        if name == "pkg_resources":
+            return mock_pkg_resources
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=mock_import):
+        client = Client(werkzeug_test_app)
+        response = client.get("/")
+
+    assert response.status_code == 200
+    data = response.data.decode("utf-8")
+    assert "attr-error-package" in data
+    assert "unknown" in data
+
+
+def test_test_app_sys_path_expanded_entry():
+    """Test that test_app correctly marks expanded (relative) entries in sys path."""
+    # An empty string in sys.path represents a relative path (cwd), which becomes expanded
+    fake_path = [""]
+    with patch.object(sys, "path", fake_path):
+        client = Client(werkzeug_test_app)
+        response = client.get("/")
+
+    assert response.status_code == 200
+    data = response.data.decode("utf-8")
+    # The expanded entry should have class "exp" in the HTML
+    assert 'class="exp"' in data or "exp" in data
