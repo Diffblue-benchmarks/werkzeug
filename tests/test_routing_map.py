@@ -11,6 +11,7 @@ from werkzeug.exceptions import MethodNotAllowed
 from werkzeug.exceptions import NotFound
 from werkzeug.routing.exceptions import BuildError
 from werkzeug.routing.exceptions import RequestRedirect
+from werkzeug.routing.exceptions import WebsocketMismatch
 from werkzeug.routing.map import Map
 from werkzeug.routing.map import MapAdapter
 from werkzeug.routing.map import _get_wsgi_string
@@ -535,6 +536,73 @@ class TestMapAdapterMatch:
         adapter = m.bind("example.com", path_info="/a//foo")
         with pytest.raises(RequestRedirect):
             adapter.match()
+
+    def test_match_no_subdomain_no_host_matching(self):
+        m = Map([Rule("/", endpoint="index")], subdomain_matching=False)
+        assert m.subdomain_matching is False
+        assert m.host_matching is False
+        adapter = m.bind("example.com", path_info="/")
+        endpoint, values = adapter.match()
+        assert endpoint == "index"
+        assert values == {}
+
+    def test_match_alias_redirect(self):
+        m = Map(
+            [
+                Rule("/canonical/<int:id>", endpoint="item"),
+                Rule("/old/<int:id>", endpoint="item", alias=True),
+            ]
+        )
+        adapter = m.bind("example.com", path_info="/old/42")
+        with pytest.raises(RequestRedirect) as exc_info:
+            adapter.match()
+        assert "/canonical/42" in exc_info.value.new_url
+
+    def test_match_websocket_mismatch(self):
+        m = Map([Rule("/ws", endpoint="ws", websocket=True)])
+        adapter = m.bind("example.com", path_info="/ws")
+        with pytest.raises(WebsocketMismatch):
+            adapter.match()
+
+    def test_match_redirect_defaults(self):
+        m = Map(
+            [
+                Rule("/home", endpoint="home", defaults={"page": 1}),
+                Rule("/home/page/<int:page>", endpoint="home"),
+            ]
+        )
+        adapter = m.bind("example.com", path_info="/home/page/1")
+        with pytest.raises(RequestRedirect) as exc_info:
+            adapter.match()
+        assert "/home" in exc_info.value.new_url
+
+    def test_match_redirect_to_string_with_variable(self):
+        m = Map([Rule("/old/<slug>", endpoint="old", redirect_to="new/<slug>")])
+        adapter = m.bind("example.com", path_info="/old/my-post")
+        with pytest.raises(RequestRedirect) as exc_info:
+            adapter.match()
+        assert "/new/my-post" in exc_info.value.new_url
+
+    def test_match_redirect_to_callable(self):
+        def my_redirect(adapter, **values):
+            return "/new/" + values["id"]
+
+        m = Map([Rule("/old/<id>", endpoint="old", redirect_to=my_redirect)])
+        adapter = m.bind("example.com", path_info="/old/42")
+        with pytest.raises(RequestRedirect) as exc_info:
+            adapter.match()
+        assert "/new/42" in exc_info.value.new_url
+
+    def test_match_redirect_to_with_subdomain(self):
+        m = Map(
+            [Rule("/old", endpoint="old", redirect_to="/new", subdomain="api")],
+            subdomain_matching=True,
+        )
+        adapter = m.bind("example.com", path_info="/old", subdomain="api")
+        with pytest.raises(RequestRedirect) as exc_info:
+            adapter.match()
+        assert "api.example.com" in exc_info.value.new_url
+        assert "/new" in exc_info.value.new_url
 
 
 # ---------------------------------------------------------------------------
