@@ -14,6 +14,7 @@ import werkzeug.serving as serving
 from werkzeug.serving import (
     DechunkedInput,
     _ansi_style,
+    generate_adhoc_ssl_context,
     generate_adhoc_ssl_pair,
     get_interface_ip,
     get_sockaddr,
@@ -832,6 +833,14 @@ class TestBaseWSGIServerInitBranches:
         mock_ssl_ctx.wrap_socket.assert_called_once()
         assert srv.ssl_context is mock_ssl_ctx
         srv.server_close()
+
+
+# ---- generate_adhoc_ssl_context tests ----
+
+
+def test_generate_adhoc_ssl_context_returns_ssl_context():
+    ctx = generate_adhoc_ssl_context()
+    assert isinstance(ctx, ssl.SSLContext)
 
 
 # ---- load_ssl_context tests ----
