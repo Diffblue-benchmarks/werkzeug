@@ -166,6 +166,28 @@ def test_debugged_application_console_init_func_falsy_becomes_none():
     assert app.console_init_func is None
 
 
+def test_debugged_application_init_logs_active_with_pin(monkeypatch):
+    # Lines 294, 295, 298: WERKZEUG_RUN_MAIN=true + pin_security=True + pin set
+    monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+    monkeypatch.setenv("WERKZEUG_DEBUG_PIN", "123-456-789")
+    logs = []
+    monkeypatch.setattr("werkzeug.debug._log", lambda level, msg, *args: logs.append((level, msg % args if args else msg)))
+    app = DebuggedApplication(simple_app, pin_security=True, pin_logging=True)
+    assert any("Debugger is active" in entry[1] for entry in logs)
+    assert any("123-456-789" in entry[1] for entry in logs)
+
+
+def test_debugged_application_init_logs_active_without_pin(monkeypatch):
+    # Lines 294, 295, 296: WERKZEUG_RUN_MAIN=true + pin_security=True + pin disabled
+    monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+    monkeypatch.setenv("WERKZEUG_DEBUG_PIN", "off")
+    logs = []
+    monkeypatch.setattr("werkzeug.debug._log", lambda level, msg, *args: logs.append((level, msg % args if args else msg)))
+    app = DebuggedApplication(simple_app, pin_security=True, pin_logging=True)
+    assert any("Debugger is active" in entry[1] for entry in logs)
+    assert any("PIN disabled" in entry[1] for entry in logs)
+
+
 # ── DebuggedApplication.pin ───────────────────────────────────────────────────
 
 
