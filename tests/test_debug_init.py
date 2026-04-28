@@ -624,3 +624,114 @@ def test_debug_application_with_exception():
 
     chunks = list(app.debug_application(env, start_response))
     assert "500" in responses[0]
+
+
+def test_debug_application_evalex_sets_preserve_context():
+    """Line 340: evalex=True sets environ['werkzeug.debug.preserve_context']."""
+    app = DebuggedApplication(simple_app, evalex=True)
+    from werkzeug.test import EnvironBuilder
+    builder = EnvironBuilder(method="GET", path="/", headers={"Host": "localhost"})
+    env = builder.get_environ()
+    env["wsgi.errors"] = StringIO("")
+
+    def start_response(status, headers, exc_info=None):
+        pass
+
+    list(app.debug_application(env, start_response))
+    assert "werkzeug.debug.preserve_context" in env
+    assert callable(env["werkzeug.debug.preserve_context"])
+
+
+def test_debug_application_app_iter_close_called_on_success():
+    """Line 347: app_iter.close() is called after successful iteration."""
+    close_called = []
+
+    class CloseableIter:
+        def __iter__(self):
+            yield b"data"
+
+        def close(self):
+            close_called.append(True)
+
+    def closeable_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return CloseableIter()
+
+    app = DebuggedApplication(closeable_app)
+    from werkzeug.test import EnvironBuilder
+    builder = EnvironBuilder(method="GET", path="/", headers={"Host": "localhost"})
+    env = builder.get_environ()
+    env["wsgi.errors"] = StringIO("")
+
+    def start_response(status, headers, exc_info=None):
+        pass
+
+    list(app.debug_application(env, start_response))
+    assert close_called, "app_iter.close() should have been called"
+
+
+def test_debug_application_app_iter_close_called_on_exception():
+    """Line 350: app_iter.close() is called when iteration raises an exception."""
+    close_called = []
+
+    class CloseableErrorIter:
+        def __iter__(self):
+            raise RuntimeError("error during iteration")
+            yield  # make it a generator
+
+        def close(self):
+            close_called.append(True)
+
+    def closeable_error_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return CloseableErrorIter()
+
+    app = DebuggedApplication(closeable_error_app)
+    from werkzeug.test import EnvironBuilder
+    builder = EnvironBuilder(method="GET", path="/", headers={"Host": "localhost"})
+    env = builder.get_environ()
+    env["wsgi.errors"] = StringIO("")
+    responses = []
+
+    def start_response(status, headers, exc_info=None):
+        responses.append(status)
+
+    list(app.debug_application(env, start_response))
+    assert close_called, "app_iter.close() should have been called on exception"
+
+
+def test_debug_application_exception_in_debugger_response_writes_to_errors():
+    """Lines 368, 373: exception during debugger response writes to wsgi.errors."""
+
+    class ErrorAfterStartIter:
+        def __iter__(self):
+            raise RuntimeError("error during streaming")
+            yield  # make it a generator with a yield
+
+        def close(self):
+            pass
+
+    def app_calls_start_response_then_errors(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return ErrorAfterStartIter()
+
+    app = DebuggedApplication(app_calls_start_response_then_errors)
+    from werkzeug.test import EnvironBuilder
+    builder = EnvironBuilder(method="GET", path="/", headers={"Host": "localhost"})
+    env = builder.get_environ()
+    env["wsgi.errors"] = StringIO("")
+
+    call_count = [0]
+
+    def start_response(status, headers, exc_info=None):
+        call_count[0] += 1
+        if call_count[0] > 1:
+            raise Exception("simulated headers-already-sent error")
+
+    try:
+        list(app.debug_application(env, start_response))
+    except Exception:
+        pass
+
+    errors = env["wsgi.errors"].getvalue()
+    assert "Debugging middleware caught exception" in errors
