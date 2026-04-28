@@ -440,3 +440,42 @@ def test_proxy_iop_iand_modifies_underlying_and_returns_proxy():
     proxy &= {2, 3}
     assert value == {2, 3}
     assert isinstance(proxy, LocalProxy)
+
+
+# ---- _ProxyLookup.__get__ uncovered paths ----
+
+def test_proxy_lookup_get_raises_when_unbound_no_fallback():
+    """Lines 319-321: except RuntimeError, fallback is None → re-raise."""
+    cv: ContextVar[str] = ContextVar("unbound_no_fallback_cv")
+    proxy = LocalProxy(cv)
+    # __str__ = _ProxyLookup(str) has no fallback
+    with pytest.raises(RuntimeError):
+        str(proxy)
+
+
+def test_proxy_lookup_get_fallback_not_attr_when_unbound():
+    """Lines 319-320, 323, 325, 330: fallback exists, is_attr=False → return fallback."""
+    cv: ContextVar[str] = ContextVar("unbound_repr_cv")
+    proxy = LocalProxy(cv)
+    # __repr__ = _ProxyLookup(repr, fallback=lambda self: f"<{type(self).__name__} unbound>")
+    result = repr(proxy)
+    assert "unbound" in result
+    assert "LocalProxy" in result
+
+
+def test_proxy_lookup_get_fallback_is_attr_when_unbound():
+    """Lines 319-320, 323, 325, 328: fallback exists, is_attr=True → call fallback()."""
+    cv: ContextVar[str] = ContextVar("unbound_wrapped_cv")
+    proxy = LocalProxy(cv)
+    # __wrapped__ = _ProxyLookup(fallback=lambda self: self._LocalProxy__wrapped, is_attr=True)
+    wrapped = proxy.__wrapped__
+    assert wrapped is cv
+
+
+def test_proxy_lookup_get_uses_getattr_when_bind_f_is_none():
+    """Line 335: bind_f is None → return getattr(obj, self.name)."""
+    value = "hello world"
+    proxy = LocalProxy(lambda: value)
+    # __format__ = _ProxyLookup() has bind_f=None
+    result = format(proxy, "")
+    assert result == "hello world"
