@@ -14,6 +14,7 @@ from werkzeug.debug.repr import (
     _add_subclass_info,
     _sequence_repr_maker,
     debug_repr,
+    dump,
 )
 
 
@@ -448,3 +449,35 @@ def test_render_object_dump_with_repr():
     gen = DebugReprGenerator()
     result = gen.render_object_dump([], "Title", repr="<span>42</span>")
     assert "42" in result
+
+
+# --- dump ---
+
+def test_dump_with_object(mocker):
+    mock_write = MagicMock()
+    mocker.patch.object(sys, "stdout", create=True)
+    sys.stdout._write = mock_write
+    dump({"key": "value"})
+    mock_write.assert_called_once()
+    call_arg = mock_write.call_args[0][0]
+    assert "key" in call_arg
+
+
+def test_dump_without_argument(mocker):
+    mock_write = MagicMock()
+    mocker.patch.object(sys, "stdout", create=True)
+    sys.stdout._write = mock_write
+    dump()
+    mock_write.assert_called_once()
+    call_arg = mock_write.call_args[0][0]
+    assert "Local variables" in call_arg
+
+
+def test_dump_with_integer(mocker):
+    mock_write = MagicMock()
+    mocker.patch.object(sys, "stdout", create=True)
+    sys.stdout._write = mock_write
+    dump(42)
+    mock_write.assert_called_once()
+    call_arg = mock_write.call_args[0][0]
+    assert "42" in call_arg
