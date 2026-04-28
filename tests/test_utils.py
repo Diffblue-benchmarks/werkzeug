@@ -390,6 +390,75 @@ def test_send_file_last_modified(tmp_file):
     resp.close()
 
 
+def test_send_file_root_path(tmp_path):
+    # Line 434: _root_path is not None -> path = os.path.join(_root_path, path_or_file)
+    f = tmp_path / "data.txt"
+    f.write_bytes(b"root path test")
+    environ = _make_environ("/")
+    resp = send_file("data.txt", environ, _root_path=tmp_path)
+    assert resp.status_code == 200
+    resp.close()
+
+
+def test_send_file_unknown_extension_defaults_to_octet_stream(tmp_path):
+    # Line 458: mimetype is None after guess_type -> "application/octet-stream"
+    f = tmp_path / "data.unknownxyz"
+    f.write_bytes(b"binary content")
+    environ = _make_environ("/")
+    resp = send_file(f, environ)
+    assert resp.content_type == "application/octet-stream"
+    resp.close()
+
+
+def test_send_file_gz_sets_content_encoding(tmp_path):
+    # Line 463: encoding is not None and not as_attachment -> Content-Encoding set
+    f = tmp_path / "archive.tar.gz"
+    f.write_bytes(b"\x1f\x8b\x00" + b"\x00" * 20)
+    environ = _make_environ("/")
+    resp = send_file(f, environ, as_attachment=False)
+    assert resp.headers.get("Content-Encoding") == "gzip"
+    resp.close()
+
+
+def test_send_file_range_not_satisfiable_closes_file(tmp_path):
+    # Lines 534-538: RequestedRangeNotSatisfiable -> file.close() and re-raise
+    from werkzeug.exceptions import RequestedRangeNotSatisfiable
+    f = tmp_path / "small.bin"
+    f.write_bytes(b"tiny")
+    environ = _make_environ("/")
+    environ["HTTP_RANGE"] = "bytes=1000-2000"
+    with pytest.raises(RequestedRangeNotSatisfiable):
+        send_file(f, environ)
+
+
+def test_send_file_range_not_satisfiable_with_bytesio():
+    # Lines 535-538: RequestedRangeNotSatisfiable with BytesIO -> file.close() and re-raise
+    from werkzeug.exceptions import RequestedRangeNotSatisfiable
+    data = io.BytesIO(b"tiny")
+    environ = _make_environ("/")
+    environ["HTTP_RANGE"] = "bytes=1000-2000"
+    with pytest.raises(RequestedRangeNotSatisfiable):
+        send_file(data, environ, mimetype="application/octet-stream")
+
+
+def test_send_file_304_removes_x_sendfile_header(tmp_path):
+    # Line 543: rv.status_code == 304 -> pop X-Sendfile header
+    f = tmp_path / "cached.txt"
+    f.write_bytes(b"cached content")
+    environ = _make_environ("/")
+    # First request to get the ETag
+    resp = send_file(f, environ, use_x_sendfile=True)
+    etag = resp.get_etag()[0]
+    resp.close()
+    # Second conditional request with matching ETag -> 304
+    environ2 = _make_environ("/")
+    environ2["HTTP_IF_NONE_MATCH"] = f'"{etag}"'
+    resp2 = send_file(f, environ2, use_x_sendfile=True)
+    assert resp2.status_code == 304
+    assert "X-Sendfile" not in resp2.headers
+    resp2.close()
+
+
 # ---------------------------------------------------------------------------
 # send_from_directory tests
 # ---------------------------------------------------------------------------
