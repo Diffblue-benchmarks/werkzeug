@@ -694,6 +694,74 @@ def test_run_wsgi_app_with_write_callable():
     assert status == "200 OK"
 
 
+def test_run_wsgi_app_with_exc_info_raises():
+    """Test that start_response re-raises exc_info when provided."""
+    import sys
+
+    try:
+        raise ValueError("wsgi exc_info error")
+    except ValueError:
+        captured_exc_info = sys.exc_info()
+
+    def exc_info_app(environ, start_response):
+        start_response("500 Internal Server Error", [("Content-Type", "text/plain")], captured_exc_info)
+        return [b"error"]
+
+    environ = create_environ("/")
+    with pytest.raises(ValueError, match="wsgi exc_info error"):
+        run_wsgi_app(exc_info_app, environ)
+
+
+def test_run_wsgi_app_buffered_calls_close():
+    """Test that close() is called on the app iterator when buffered=True."""
+    close_called = []
+
+    class CloseableApp:
+        def __iter__(self):
+            yield b"hello"
+
+        def close(self):
+            close_called.append(True)
+
+    def closeable_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return CloseableApp()
+
+    environ = create_environ("/")
+    app_iter, status, headers = run_wsgi_app(closeable_app, environ, buffered=True)
+    assert status == "200 OK"
+    assert close_called, "close() should have been called during buffered iteration"
+
+
+def test_run_wsgi_app_unbuffered_wraps_close():
+    """Test that app_iter is wrapped with ClosingIterator when close_func exists and buffer is non-empty."""
+    from werkzeug.wsgi import ClosingIterator
+
+    close_called = []
+
+    class CloseableApp:
+        def __iter__(self):
+            yield b"chunk1"
+            yield b"chunk2"
+
+        def close(self):
+            close_called.append(True)
+
+    def closeable_app(environ, start_response):
+        start_response("200 OK", [("Content-Type", "text/plain")])
+        return CloseableApp()
+
+    environ = create_environ("/")
+    app_iter, status, headers = run_wsgi_app(closeable_app, environ, buffered=False)
+    assert status == "200 OK"
+    assert isinstance(app_iter, ClosingIterator)
+    # Consuming the iterator and closing should trigger close_func
+    list(app_iter)
+    if hasattr(app_iter, "close"):
+        app_iter.close()
+    assert close_called, "close() should be called via ClosingIterator"
+
+
 # ---------------------------------------------------------------------------
 # Client.__init__
 # ---------------------------------------------------------------------------
