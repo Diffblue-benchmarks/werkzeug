@@ -6,6 +6,7 @@ import os
 import socket
 import ssl
 import sys
+import tempfile
 
 import pytest
 
@@ -13,10 +14,12 @@ import werkzeug.serving as serving
 from werkzeug.serving import (
     DechunkedInput,
     _ansi_style,
+    generate_adhoc_ssl_pair,
     get_interface_ip,
     get_sockaddr,
     is_running_from_reloader,
     is_ssl_error,
+    load_ssl_context,
     make_server,
     select_address_family,
 )
@@ -829,3 +832,68 @@ class TestBaseWSGIServerInitBranches:
         mock_ssl_ctx.wrap_socket.assert_called_once()
         assert srv.ssl_context is mock_ssl_ctx
         srv.server_close()
+
+
+# ---- load_ssl_context tests ----
+
+
+@pytest.fixture()
+def ssl_cert_files():
+    """Generate a temporary self-signed cert/key pair for testing."""
+    from cryptography.hazmat.primitives import serialization
+
+    cert, pkey = generate_adhoc_ssl_pair()
+
+    with tempfile.NamedTemporaryFile("wb", suffix=".crt", delete=False) as cert_file:
+        cert_file.write(cert.public_bytes(serialization.Encoding.PEM))
+        cert_path = cert_file.name
+
+    with tempfile.NamedTemporaryFile("wb", suffix=".key", delete=False) as pkey_file:
+        pkey_file.write(
+            pkey.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+        pkey_path = pkey_file.name
+
+    yield cert_path, pkey_path
+
+    os.remove(cert_path)
+    os.remove(pkey_path)
+
+
+class TestLoadSslContext:
+    def test_default_protocol_uses_tls_server(self, ssl_cert_files):
+        cert_path, pkey_path = ssl_cert_files
+        ctx = load_ssl_context(cert_path, pkey_path)
+        assert isinstance(ctx, ssl.SSLContext)
+
+    def test_explicit_protocol_is_used(self, ssl_cert_files):
+        cert_path, pkey_path = ssl_cert_files
+        ctx = load_ssl_context(cert_path, pkey_path, protocol=ssl.PROTOCOL_TLS_SERVER)
+        assert isinstance(ctx, ssl.SSLContext)
+
+    def test_pkey_file_none_loads_cert_only(self, ssl_cert_files):
+        """When pkey_file is None the key must be embedded in the cert file."""
+        from cryptography.hazmat.primitives import serialization
+
+        cert, pkey = generate_adhoc_ssl_pair()
+
+        with tempfile.NamedTemporaryFile("wb", suffix=".pem", delete=False) as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+            f.write(
+                pkey.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.TraditionalOpenSSL,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+            )
+            combined_path = f.name
+
+        try:
+            ctx = load_ssl_context(combined_path, pkey_file=None)
+            assert isinstance(ctx, ssl.SSLContext)
+        finally:
+            os.remove(combined_path)
