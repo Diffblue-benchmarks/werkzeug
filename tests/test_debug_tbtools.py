@@ -173,6 +173,51 @@ class TestProcessTraceback:
 
         assert isinstance(result, traceback.TracebackException)
 
+    def test_tracebacklimit_positive(self, monkeypatch):
+        monkeypatch.setattr(sys, "tracebacklimit", 5, raising=False)
+
+        exc = _make_simple_exception()
+        result = _process_traceback(exc)
+
+        assert isinstance(result, traceback.TracebackException)
+
+    def test_tracebacklimit_negative(self, monkeypatch):
+        monkeypatch.setattr(sys, "tracebacklimit", -1, raising=False)
+
+        exc = _make_simple_exception()
+        result = _process_traceback(exc)
+
+        assert isinstance(result, traceback.TracebackException)
+        assert len(result.stack) == 0
+
+    def test_tracebacklimit_zero(self, monkeypatch):
+        monkeypatch.setattr(sys, "tracebacklimit", 0, raising=False)
+
+        exc = _make_simple_exception()
+        result = _process_traceback(exc)
+
+        assert len(result.stack) == 0
+
+    def test_global_ns_no_name_triggers_local_ns_lookup(self):
+        # When global_ns has no __name__, local_ns is checked (line 200).
+        # Use skip=1 to skip the test frame and make the exec'd frame outermost.
+        try:
+            exec("raise ValueError('no name in globals')", {})
+        except ValueError as exc:
+            result = _process_traceback(exc, hide=False, skip=1)
+
+        assert isinstance(result, traceback.TracebackException)
+
+    def test_codeop_frame_removed(self):
+        # When the first frame's __name__ is "codeop", it is removed (line 203).
+        # Use skip=1 to skip the test frame, making the exec'd frame (with __name__=="codeop") outermost.
+        try:
+            exec("raise ValueError('codeop frame')", {"__name__": "codeop"})
+        except ValueError as exc:
+            result = _process_traceback(exc, hide=False, skip=1)
+
+        assert len(result.stack) == 0
+
 
 class TestDebugTraceback:
     def test_init(self):
