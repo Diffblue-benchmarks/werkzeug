@@ -720,3 +720,112 @@ class TestBaseWSGIServerServeForever:
         with pytest.raises(RuntimeError, match="unexpected"):
             srv.serve_forever()
         mock_close.assert_called_once()
+
+
+# ---- BaseWSGIServer.__init__ branch coverage tests ----
+
+
+class TestBaseWSGIServerInitBranches:
+    """Target uncovered branches in BaseWSGIServer.__init__."""
+
+    @pytest.mark.skipif(
+        not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not available"
+    )
+    def test_unix_socket_cleanup_removes_existing_file(self, tmp_path, mocker):
+        sock_path = tmp_path / "test.sock"
+        sock_path.write_bytes(b"leftover")
+        host = f"unix://{sock_path}"
+        mocker.patch.object(serving.BaseWSGIServer, "server_bind")
+        mocker.patch.object(serving.BaseWSGIServer, "server_activate")
+
+        srv = serving.BaseWSGIServer(host, 0, simple_app)
+        srv.server_close()
+
+        assert not sock_path.exists()
+
+    def test_oserror_eaddrinuse_prints_port_and_exits(self, mocker, capsys):
+        import errno as _errno
+
+        err = OSError(_errno.EADDRINUSE, "Address already in use")
+        mocker.patch.object(serving.BaseWSGIServer, "server_bind", side_effect=err)
+        mock_exit = mocker.patch("sys.exit")
+
+        serving.BaseWSGIServer("127.0.0.1", 19876, simple_app)
+
+        captured = capsys.readouterr()
+        assert "19876" in captured.err
+        mock_exit.assert_called_once_with(1)
+
+    def test_oserror_non_eaddrinuse_prints_strerror_and_exits(self, mocker, capsys):
+        import errno as _errno
+
+        err = OSError(_errno.EACCES, "Permission denied")
+        mocker.patch.object(serving.BaseWSGIServer, "server_bind", side_effect=err)
+        mock_exit = mocker.patch("sys.exit")
+
+        serving.BaseWSGIServer("127.0.0.1", 0, simple_app)
+
+        captured = capsys.readouterr()
+        assert "Permission denied" in captured.err
+        mock_exit.assert_called_once_with(1)
+
+    def test_oserror_darwin_port_5000_prints_airplay_message(
+        self, monkeypatch, mocker, capsys
+    ):
+        import errno as _errno
+
+        err = OSError(_errno.EADDRINUSE, "Address already in use")
+        mocker.patch.object(serving.BaseWSGIServer, "server_bind", side_effect=err)
+        mocker.patch("sys.exit")
+        monkeypatch.setattr(sys, "platform", "darwin")
+
+        serving.BaseWSGIServer("127.0.0.1", 5000, simple_app)
+
+        captured = capsys.readouterr()
+        assert "AirPlay" in captured.err
+
+    def test_base_exception_closes_and_reraises(self, mocker):
+        mocker.patch.object(
+            serving.BaseWSGIServer, "server_bind", side_effect=KeyboardInterrupt
+        )
+
+        with pytest.raises(KeyboardInterrupt):
+            serving.BaseWSGIServer("127.0.0.1", 0, simple_app)
+
+    def test_ssl_tuple_context_loads_and_wraps(self, mocker):
+        mock_ssl_ctx = mocker.MagicMock()
+        mock_wrapped = mocker.MagicMock()
+
+        def wrap_side_effect(sock, server_side=True):
+            sock.close()
+            return mock_wrapped
+
+        mock_ssl_ctx.wrap_socket.side_effect = wrap_side_effect
+        mocker.patch("werkzeug.serving.load_ssl_context", return_value=mock_ssl_ctx)
+
+        srv = serving.BaseWSGIServer(
+            "127.0.0.1", 0, simple_app, ssl_context=("cert.pem", "key.pem")
+        )
+        mock_ssl_ctx.wrap_socket.assert_called_once()
+        assert srv.ssl_context is mock_ssl_ctx
+        srv.server_close()
+
+    def test_ssl_adhoc_context_generates_and_wraps(self, mocker):
+        mock_ssl_ctx = mocker.MagicMock()
+        mock_wrapped = mocker.MagicMock()
+
+        def wrap_side_effect(sock, server_side=True):
+            sock.close()
+            return mock_wrapped
+
+        mock_ssl_ctx.wrap_socket.side_effect = wrap_side_effect
+        mocker.patch(
+            "werkzeug.serving.generate_adhoc_ssl_context", return_value=mock_ssl_ctx
+        )
+
+        srv = serving.BaseWSGIServer(
+            "127.0.0.1", 0, simple_app, ssl_context="adhoc"
+        )
+        mock_ssl_ctx.wrap_socket.assert_called_once()
+        assert srv.ssl_context is mock_ssl_ctx
+        srv.server_close()
