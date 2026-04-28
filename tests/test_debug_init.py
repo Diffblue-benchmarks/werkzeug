@@ -757,3 +757,44 @@ def test_debug_application_exception_in_debugger_response_writes_to_errors():
 
     errors = env["wsgi.errors"].getvalue()
     assert "Debugging middleware caught exception" in errors
+
+
+# ── get_pin_and_cookie_name: uncovered lines ──────────────────────────────────
+
+
+def test_get_pin_and_cookie_name_getuser_keyerror(monkeypatch):
+    # Lines 174-175: getpass.getuser() raises KeyError -> username = None
+    monkeypatch.delenv("WERKZEUG_DEBUG_PIN", raising=False)
+    import getpass
+    monkeypatch.setattr(getpass, "getuser", lambda: (_ for _ in ()).throw(KeyError("no user")))
+    pin, cookie_name = get_pin_and_cookie_name(simple_app)
+    assert pin is not None
+    assert cookie_name.startswith("__wzd")
+
+
+def test_get_pin_and_cookie_name_getuser_oserror(monkeypatch):
+    # Lines 174-175: getpass.getuser() raises OSError -> username = None
+    monkeypatch.delenv("WERKZEUG_DEBUG_PIN", raising=False)
+    import getpass
+    monkeypatch.setattr(getpass, "getuser", lambda: (_ for _ in ()).throw(OSError("no user")))
+    pin, cookie_name = get_pin_and_cookie_name(simple_app)
+    assert pin is not None
+    assert cookie_name.startswith("__wzd")
+
+
+def test_get_pin_and_cookie_name_falsy_bit_skipped(monkeypatch):
+    # Line 196: continue when bit is falsy (e.g. get_machine_id returns None)
+    monkeypatch.delenv("WERKZEUG_DEBUG_PIN", raising=False)
+    monkeypatch.setattr("werkzeug.debug.get_machine_id", lambda: None)
+    pin, cookie_name = get_pin_and_cookie_name(simple_app)
+    assert pin is not None
+    assert cookie_name.startswith("__wzd")
+
+
+def test_get_pin_and_cookie_name_rv_set_to_num_directly(monkeypatch):
+    # Line 221: rv = num when num length not divisible by 5, 4, or 3
+    # A 7-digit pin: 7 % 5 != 0, 7 % 4 != 0, 7 % 3 != 0 -> hits else branch
+    monkeypatch.setenv("WERKZEUG_DEBUG_PIN", "1234567")
+    pin, cookie_name = get_pin_and_cookie_name(simple_app)
+    assert pin == "1234567"
+    assert cookie_name.startswith("__wzd")
