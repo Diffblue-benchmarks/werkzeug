@@ -502,6 +502,160 @@ class TestWSGIRequestHandlerAddressString:
         mock_internal_log.assert_called_once()
 
 
+class TestRunSimpleExtended:
+    """Tests for run_simple covering server startup and branching logic."""
+
+    def _make_mock_srv(self, mocker):
+        mock_srv = mocker.MagicMock()
+        mock_srv.fileno.return_value = 99
+        return mock_srv
+
+    def test_run_simple_no_reloader_serve_forever(self, mocker, monkeypatch):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mocker.patch("werkzeug.serving.make_server", return_value=mock_srv)
+        mocker.patch("werkzeug.serving._log")
+
+        serving.run_simple("127.0.0.1", 0, simple_app)
+
+        mock_srv.socket.set_inheritable.assert_called_once_with(True)
+        mock_srv.log_startup.assert_called_once()
+        mock_srv.serve_forever.assert_called_once()
+
+    def test_run_simple_sets_server_fd_env(self, mocker, monkeypatch):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mocker.patch("werkzeug.serving.make_server", return_value=mock_srv)
+        mocker.patch("werkzeug.serving._log")
+
+        serving.run_simple("127.0.0.1", 0, simple_app)
+
+        assert os.environ.get("WERKZEUG_SERVER_FD") == "99"
+
+    def test_run_simple_static_files_wraps_app(self, mocker, monkeypatch):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mock_make_server = mocker.patch(
+            "werkzeug.serving.make_server", return_value=mock_srv
+        )
+        mocker.patch("werkzeug.serving._log")
+        mock_middleware_cls = mocker.patch(
+            "werkzeug.middleware.shared_data.SharedDataMiddleware"
+        )
+        wrapped = mocker.MagicMock()
+        mock_middleware_cls.return_value = wrapped
+
+        serving.run_simple(
+            "127.0.0.1", 0, simple_app, static_files={"/static": "/tmp"}
+        )
+
+        mock_middleware_cls.assert_called_once_with(simple_app, {"/static": "/tmp"})
+        # make_server should receive the wrapped app
+        call_args = mock_make_server.call_args
+        assert call_args[0][2] is wrapped
+
+    def test_run_simple_use_debugger_wraps_app(self, mocker, monkeypatch):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mock_make_server = mocker.patch(
+            "werkzeug.serving.make_server", return_value=mock_srv
+        )
+        mocker.patch("werkzeug.serving._log")
+        mock_debugged_cls = mocker.patch("werkzeug.debug.DebuggedApplication")
+        wrapped_debug = mocker.MagicMock()
+        wrapped_debug.trusted_hosts = []
+        mock_debugged_cls.return_value = wrapped_debug
+
+        serving.run_simple("127.0.0.1", 0, simple_app, use_debugger=True)
+
+        mock_debugged_cls.assert_called_once_with(simple_app, evalex=True)
+        # hostname not in exclusion set, so should be added to trusted_hosts
+        assert "127.0.0.1" in wrapped_debug.trusted_hosts
+        call_args = mock_make_server.call_args
+        assert call_args[0][2] is wrapped_debug
+
+    def test_run_simple_debugger_all_hosts_not_appended(self, mocker, monkeypatch):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mocker.patch("werkzeug.serving.make_server", return_value=mock_srv)
+        mocker.patch("werkzeug.serving._log")
+        mock_debugged_cls = mocker.patch("werkzeug.debug.DebuggedApplication")
+        wrapped_debug = mocker.MagicMock()
+        wrapped_debug.trusted_hosts = []
+        mock_debugged_cls.return_value = wrapped_debug
+
+        serving.run_simple("0.0.0.0", 0, simple_app, use_debugger=True)
+
+        # "0.0.0.0" is in the exclusion set, so trusted_hosts should NOT be appended
+        assert "0.0.0.0" not in wrapped_debug.trusted_hosts
+
+    def test_run_simple_from_reloader_reads_fd(self, mocker, monkeypatch):
+        monkeypatch.setenv("WERKZEUG_RUN_MAIN", "true")
+        monkeypatch.setenv("WERKZEUG_SERVER_FD", "7")
+        mock_srv = self._make_mock_srv(mocker)
+        mock_make_server = mocker.patch(
+            "werkzeug.serving.make_server", return_value=mock_srv
+        )
+        mocker.patch("werkzeug.serving._log")
+
+        serving.run_simple("127.0.0.1", 0, simple_app)
+
+        call_kwargs = mock_make_server.call_args[1]
+        assert call_kwargs.get("fd") == 7
+        # Not running from reloader main startup, so log_startup not called
+        mock_srv.log_startup.assert_not_called()
+
+    def test_run_simple_with_reloader_calls_run_with_reloader(
+        self, mocker, monkeypatch
+    ):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mocker.patch("werkzeug.serving.make_server", return_value=mock_srv)
+        mocker.patch("werkzeug.serving._log")
+        mock_run_with_reloader = mocker.patch(
+            "werkzeug._reloader.run_with_reloader"
+        )
+
+        serving.run_simple(
+            "127.0.0.1",
+            0,
+            simple_app,
+            use_reloader=True,
+            reloader_interval=2,
+            reloader_type="stat",
+        )
+
+        mock_run_with_reloader.assert_called_once()
+        call_kwargs = mock_run_with_reloader.call_args[1]
+        assert call_kwargs["interval"] == 2
+        assert call_kwargs["reloader_type"] == "stat"
+        mock_srv.server_close.assert_called_once()
+
+    def test_run_simple_with_reloader_server_close_on_exception(
+        self, mocker, monkeypatch
+    ):
+        monkeypatch.delenv("WERKZEUG_RUN_MAIN", raising=False)
+        monkeypatch.delenv("WERKZEUG_SERVER_FD", raising=False)
+        mock_srv = self._make_mock_srv(mocker)
+        mocker.patch("werkzeug.serving.make_server", return_value=mock_srv)
+        mocker.patch("werkzeug.serving._log")
+        mocker.patch(
+            "werkzeug._reloader.run_with_reloader",
+            side_effect=KeyboardInterrupt,
+        )
+
+        with pytest.raises(KeyboardInterrupt):
+            serving.run_simple("127.0.0.1", 0, simple_app, use_reloader=True)
+
+        mock_srv.server_close.assert_called_once()
+
+
 class TestWSGIRequestHandlerWithServer:
     """Tests that require a real server."""
 
